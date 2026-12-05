@@ -46,6 +46,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Check local Aither Router and opencopilot.dev / openAW reachability")
     p_doc.add_argument("--router", default="local", help="Router target URL or 'local' / 'aitherium'")
 
+    p_pack = sub.add_parser("dev-pack", help="Print the 1-command OpenCopilot Dev Env Pack (AitherZeal-35B + awdk + awsh TUI + awpack + AitherZero + awsettings)")
+    p_pack.add_argument("--preset", default="balanced", choices=list(PRESETS.keys()))
+    p_pack.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON manifest")
+
     return parser
 
 
@@ -83,6 +87,37 @@ def main(argv: list[str] | None = None) -> int:
         }
         print(json.dumps(checks, indent=2))
         return 0 if checks["opencopilot_manifest"]["ok"] else 1
+
+    if args.command == "dev-pack":
+        plan = {
+            "pack": "opencopilot.dev",
+            "preset": args.preset,
+            "default_model": "aitherzeal-35b",
+            "awpack": "opencopilot.dev",
+            "awsettings_domain": "opencopilot",
+            "awskill": "opencopilot-dev-pack",
+            "aitherzero_playbook": "Invoke-AitherPlaybook -Name opencopilot-dev",
+            "quickstart": [
+                "pip install aither-adk opencopilot-cli",
+                "adk login && adk pack enable opencopilot.dev",
+                f"opencopilot preset {args.preset}",
+                "adk harness up && awsh",
+            ],
+            "links": {
+                "hub": "https://opencopilot.dev",
+                "openaw": "https://www.openaw.org/p/opencopilot",
+                "router": "https://aitherium.com/router/",
+                "github": "https://github.com/Aitherium/opencopilot",
+            },
+        }
+        if args.as_json:
+            print(json.dumps(plan, indent=2))
+        else:
+            print("# OpenCopilot Dev Env Pack (AitherZeal-35B + awdk + awsh TUI)")
+            for step in plan["quickstart"]:
+                print(step)
+            print(f"# AitherZero Playbook: {plan['aitherzero_playbook']}")
+        return 0
 
     return 2
 
