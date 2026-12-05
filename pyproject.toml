@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opencopilot-cli"
+version = "0.1.0"
+description = "Open-source CLI & open policy client for OpenCopilot (opencopilot.dev), Aither Router, and openAW"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Homepage = "https://opencopilot.dev"
+Documentation = "https://www.openaw.org/copilot"
+Router = "https://aitherium.com/router/"
+Repository = "https://github.com/Aitherium/opencopilot"
+
+[project.scripts]
+opencopilot = "opencopilot.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

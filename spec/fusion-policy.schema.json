@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://opencopilot.dev/spec/fusion-policy.schema.json",
+  "title": "OpenCopilot Routing Policy",
+  "description": "Open REST contract for configuring local-first coding router presets and spend caps across CLI, IDE, Discord, and openAW clients.",
+  "type": "object",
+  "required": ["preset", "max_task_cost_usd"],
+  "properties": {
+    "tenant_id": {
+      "type": "string",
+      "description": "Optional workspace or tenant identifier"
+    },
+    "preset": {
+      "type": "string",
+      "enum": ["sovereign", "balanced", "max"],
+      "description": "Routing tier preset"
+    },
+    "max_task_cost_usd": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 50,
+      "description": "Hard per-task USD spend cap (0.00 enforces local-only execution)"
+    },
+    "daily_budget_usd": {
+      "type": "number",
+      "minimum": 0,
+      "description": "Optional daily workspace spend ceiling in USD"
+    },
+    "byok_provider": {
+      "type": "string",
+      "enum": ["none", "openrouter", "openai", "anthropic", "deepseek"],
+      "description": "Optional user-supplied cloud escalation provider"
+    }
+  },
+  "additionalProperties": false
+}
