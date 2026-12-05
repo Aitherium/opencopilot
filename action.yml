@@ -1,0 +1,80 @@
+name: "OpenCopilot Guard — Local-First Autonomous Security Scanner"
+description: "Zero-SaaS PR diff, CI/CD, secret, AST, and supply-chain security scanner with native SARIF output. Apache-2.0."
+author: "Aitherium"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  mode:
+    description: "Scan mode: 'diff' (changed PR lines only) or 'full' (entire repository)"
+    required: false
+    default: "diff"
+  diff-base:
+    description: "Base git ref when mode is 'diff' (defaults to origin/$GITHUB_BASE_REF or HEAD~1)"
+    required: false
+    default: ""
+  fail-on:
+    description: "Minimum severity to fail the workflow: critical, high, medium, low, none"
+    required: false
+    default: "high"
+  sarif-file:
+    description: "Optional output path for SARIF 2.1.0 report (for GitHub Code Scanning)"
+    required: false
+    default: "opencopilot-guard.sarif"
+  llm-url:
+    description: "Optional OpenAI-compatible router URL for local/BYOK semantic triage (e.g. http://127.0.0.1:8150/v1)"
+    required: false
+    default: ""
+  llm-model:
+    description: "Model name when llm-url is provided"
+    required: false
+    default: "aitherzeal-35b"
+
+outputs:
+  finding-count:
+    description: "Total number of findings detected"
+    value: ${{ steps.scan.outputs.finding_count }}
+  sarif-file:
+    description: "Path to generated SARIF report"
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run OpenCopilot Guard
+      id: scan
+      shell: bash
+      env:
+        OCG_MODE: ${{ inputs.mode }}
+        OCG_DIFF_BASE: ${{ inputs.diff-base }}
+        OCG_FAIL_ON: ${{ inputs.fail-on }}
+        OCG_SARIF_FILE: ${{ inputs.sarif-file }}
+        OCG_LLM_URL: ${{ inputs.llm-url }}
+        OCG_LLM_MODEL: ${{ inputs.llm-model }}
+      run: |
+        set -euo pipefail
+        export PYTHONPATH="${{ github.action_path }}/src:${PYTHONPATH:-}"
+        ARGS=(guard .)
+        if [ "$OCG_MODE" = "diff" ]; then
+          BASE="$OCG_DIFF_BASE"
+          if [ -z "$BASE" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+            BASE="origin/${GITHUB_BASE_REF}...HEAD"
+          elif [ -z "$BASE" ]; then
+            BASE="HEAD~1...HEAD"
+          fi
+          ARGS+=(--diff "$BASE")
+        fi
+        ARGS+=(--fail-on "$OCG_FAIL_ON" --sarif "$OCG_SARIF_FILE")
+        if [ -n "$OCG_LLM_URL" ]; then
+          ARGS+=(--llm-url "$OCG_LLM_URL" --llm-model "$OCG_LLM_MODEL")
+        fi
+        set +e
+        python3 -m opencopilot.cli "${ARGS[@]}" --format markdown > /tmp/ocg-report.md
+        RC=$?
+        set -e
+        cat /tmp/ocg-report.md >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        cat /tmp/ocg-report.md
+        COUNT=$(python3 -c "import json; d=json.load(open('$OCG_SARIF_FILE')); print(len(d['runs'][0]['results']))" 2>/dev/null || echo "0")
+        echo "finding_count=$COUNT" >> "$GITHUB_OUTPUT"
+        exit $RC

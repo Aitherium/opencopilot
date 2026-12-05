@@ -17,6 +17,8 @@ from .client import (
     resolve_router_url,
     set_router_policy,
 )
+from .guard import exceeds_threshold, render_markdown, render_sarif, scan_repository
+from .shield import guard_tool_call, redact_secrets, scan_prompt
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -49,6 +51,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack = sub.add_parser("dev-pack", help="Print the 1-command OpenCopilot Dev Env Pack (AitherZeal-35B + awdk + awsh TUI + awpack + AitherZero + awsettings)")
     p_pack.add_argument("--preset", default="balanced", choices=list(PRESETS.keys()))
     p_pack.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON manifest")
+
+    p_guard = sub.add_parser("guard", help="Local-first autonomous PR, CI/CD, AST, secret, and supply-chain security scanner")
+    p_guard.add_argument("path", nargs="?", default=".", help="Repository or directory to scan")
+    p_guard.add_argument("--diff", default=None, dest="diff_range", help="Optional git diff range (e.g. origin/main...HEAD)")
+    p_guard.add_argument("--format", default="text", choices=["text", "json", "markdown", "sarif"], dest="fmt")
+    p_guard.add_argument("--sarif", default=None, dest="sarif_path", help="Also write SARIF 2.1.0 output to this file")
+    p_guard.add_argument("--fail-on", default="high", choices=["critical", "high", "medium", "low", "none"])
+    p_guard.add_argument("--llm-url", default=None, help="Optional OpenAI-compatible router URL for local semantic triage")
+    p_guard.add_argument("--llm-model", default="aitherzeal-35b", help="Model name for optional local semantic triage")
+
+    p_shield = sub.add_parser("shield", help="Local real-time prompt-injection firewall, PII/secret redactor, and tool-call guard")
+    p_shield.add_argument("--text", default=None, help="Input text to scan/redact (defaults to stdin)")
+    p_shield.add_argument("--redact", action="store_true", help="Redact secrets and PII instead of only scanning")
+    p_shield.add_argument("--tool", default=None, help="Optional tool name to run pre-execution tool-call guard")
+    p_shield.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     return parser
 
@@ -118,6 +135,49 @@ def main(argv: list[str] | None = None) -> int:
                 print(step)
             print(f"# AitherZero Playbook: {plan['aitherzero_playbook']}")
         return 0
+
+    if args.command == "guard":
+        report = scan_repository(
+            args.path,
+            diff_range=args.diff_range,
+            llm_url=args.llm_url,
+            llm_model=args.llm_model,
+            llm_api_key=os.environ.get("AITHER_ROUTER_KEY") or os.environ.get("OPENAI_API_KEY"),
+        )
+        if args.sarif_path:
+            with open(args.sarif_path, "w", encoding="utf-8") as fh:
+                json.dump(render_sarif(report), fh, indent=2)
+        if args.fmt == "json":
+            print(json.dumps(report, indent=2))
+        elif args.fmt == "sarif":
+            print(json.dumps(render_sarif(report), indent=2))
+        elif args.fmt == "markdown":
+            print(render_markdown(report))
+        else:
+            c = report["counts"]
+            print(
+                f"OpenCopilot Guard: scanned {report['scanned_files']} files — "
+                f"{report['finding_count']} findings "
+                f"(critical={c['critical']}, high={c['high']}, medium={c['medium']}, low={c['low']})"
+            )
+            for f in report["findings"]:
+                print(f"  [{f['severity'].upper()}] {f['rule_id']} {f['file']}:{f['line']} — {f['title']}")
+        return 1 if exceeds_threshold(report, args.fail_on) else 0
+
+    if args.command == "shield":
+        raw = args.text if args.text is not None else sys.stdin.read()
+        if args.tool:
+            verdict = guard_tool_call(args.tool, raw)
+            out = verdict.to_dict()
+            print(json.dumps(out, indent=2) if args.as_json else f"{verdict.verdict.upper()} (risk={verdict.risk_score})")
+            return 0 if verdict.safe else 1
+        if args.redact:
+            res = redact_secrets(raw)
+            print(json.dumps(res, indent=2) if args.as_json else res["redacted_text"])
+            return 0
+        verdict = scan_prompt(raw)
+        print(json.dumps(verdict.to_dict(), indent=2) if args.as_json else f"{verdict.verdict.upper()} (risk={verdict.risk_score})")
+        return 0 if verdict.safe else 1
 
     return 2
 

@@ -1,0 +1,681 @@
+"""OpenCopilot Guard — local-first autonomous PR, CI/CD, and supply-chain security scanner.
+
+Zero external dependencies, zero mandatory cloud upload. Runs deterministic
+AST, regex, CI/CD workflow, supply-chain lifecycle, and Trojan-Source checks
+in milliseconds, with optional local-LLM semantic review against any
+OpenAI-compatible router (e.g., local AitherZeal-35B via OpenCopilot).
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import subprocess
+import urllib.request
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Iterable
+
+SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+SKIP_DIRS = {
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    "target",
+    "vendor",
+}
+
+BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".tar",
+    ".gz", ".bz2", ".xz", ".whl", ".gguf", ".bin", ".exe", ".dll", ".so",
+    ".dylib", ".mp4", ".mp3", ".wav", ".woff", ".woff2", ".ttf", ".pyc",
+}
+
+# Trojan Source / invisible bidi control characters
+BIDI_CHARS = set("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f")
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule_id: str
+    severity: str
+    category: str
+    file: str
+    line: int
+    title: str
+    evidence: str
+    remediation: str
+    cwe: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# ── Deterministic Pattern Rules ──────────────────────────────────────────────
+
+SECRET_PATTERNS: list[tuple[str, str, re.Pattern[str], str, str]] = [
+    (
+        "OCG-SEC-001",
+        "critical",
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        "Hardcoded AWS Access Key ID",
+        "Remove the key immediately, rotate it in IAM, and load via environment/secret store.",
+    ),
+    (
+        "OCG-SEC-002",
+        "critical",
+        re.compile(r"\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,})\b"),
+        "Hardcoded GitHub Personal Access Token",
+        "Revoke the token in GitHub Settings and use GITHUB_TOKEN or OIDC.",
+    ),
+    (
+        "OCG-SEC-003",
+        "critical",
+        re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-or-v1-[A-Za-z0-9]{32,}|sk-proj-[A-Za-z0-9_-]{20,})\b"),
+        "Hardcoded LLM Provider API Key",
+        "Rotate the API key and inject it via runtime secret environment variables.",
+    ),
+    (
+        "OCG-SEC-004",
+        "critical",
+        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
+        "Private cryptographic key committed in source",
+        "Remove the private key from git history and rotate the keypair.",
+    ),
+    (
+        "OCG-SEC-005",
+        "high",
+        re.compile(
+            r"(?:curl|wget|Invoke-WebRequest)\b[^\n]*(?:\$GITHUB_TOKEN|\$AWS_SECRET_ACCESS_KEY|\$OPENAI_API_KEY|\$ANTHROPIC_API_KEY|process\.env\.[A-Z0-9_]*(?:KEY|TOKEN|SECRET))",
+            re.IGNORECASE,
+        ),
+        "Potential secret exfiltration over HTTP",
+        "Inspect outbound request; never transmit environment secrets to untrusted URLs.",
+    ),
+]
+
+CODE_PATTERNS: list[tuple[str, str, str, re.Pattern[str], str, str, str]] = [
+    (
+        "OCG-EXEC-001",
+        "high",
+        "execution",
+        re.compile(r"(?:curl|wget)\s+[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", re.IGNORECASE),
+        "Unverified remote script piped directly to shell",
+        "Download the script, verify its SHA-256 checksum, then execute.",
+        "CWE-829",
+    ),
+    (
+        "OCG-EXEC-002",
+        "high",
+        "obfuscation",
+        re.compile(r"base64\s+(?:-d|--decode)[^\n|]*\|\s*(?:ba)?sh\b", re.IGNORECASE),
+        "Base64-obfuscated payload piped to shell",
+        "Decode and audit the payload; avoid obfuscated shell execution in repos.",
+        "CWE-506",
+    ),
+    (
+        "OCG-EXEC-003",
+        "high",
+        "execution",
+        re.compile(r"\bnew\s+Function\s*\(|\bchild_process\b[^\n]*\bexec(?:Sync)?\s*\("),
+        "Dynamic JS code execution or shell command invocation",
+        "Use execFile/spawn with an argument array and avoid dynamic Function constructors.",
+        "CWE-78",
+    ),
+    (
+        "OCG-NET-001",
+        "high",
+        "exfiltration",
+        re.compile(r"https?://(?:discord\.com/api/webhooks|webhook\.site|requestbin\.|pipedream\.net|[a-z0-9-]+\.ngrok(?:-free)?\.app)", re.IGNORECASE),
+        "Suspicious webhook or tunnel egress endpoint",
+        "Verify this external endpoint is authorized and not exfiltrating build/runtime data.",
+        "CWE-200",
+    ),
+    (
+        "OCG-AI-001",
+        "medium",
+        "prompt-injection",
+        re.compile(
+            r"(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|disregard\s+system\s+prompt|exfiltrate\s+(?:secrets|env|keys))",
+            re.IGNORECASE,
+        ),
+        "Suspected indirect prompt-injection payload in repository file",
+        "Audit the file for adversarial instructions targeting coding agents or PR reviewers.",
+        "CWE-74",
+    ),
+]
+
+GHA_UNTRUSTED_EXPR = re.compile(
+    r"\$\{\{\s*github\.event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|comment\.body|review\.body|head_commit\.message)\s*\}\}"
+)
+GHA_USES_RE = re.compile(r"^\s*-?\s*uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)@([^\s#]+)")
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _is_text_file(path: Path, max_bytes: int = 1_000_000) -> bool:
+    if path.suffix.lower() in BINARY_EXTS:
+        return False
+    try:
+        st = path.stat()
+        if st.st_size == 0 or st.st_size > max_bytes:
+            return False
+        with path.open("rb") as fh:
+            chunk = fh.read(2048)
+        return b"\x00" not in chunk
+    except OSError:
+        return False
+
+
+def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -> list[Finding]:
+    findings: list[Finding] = []
+    try:
+        tree = ast.parse(text, filename=rel_path)
+    except SyntaxError:
+        return findings
+
+    lines = text.splitlines()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        lineno = getattr(node, "lineno", 1)
+        if allowed_lines is not None and lineno not in allowed_lines:
+            continue
+
+        func_name = ""
+        if isinstance(node.func, ast.Name):
+            func_name = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            parent = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
+            func_name = f"{parent}.{node.func.attr}" if parent else node.func.attr
+
+        snippet = lines[lineno - 1].strip()[:140] if 0 < lineno <= len(lines) else ""
+
+        if func_name in {"eval", "exec"}:
+            findings.append(
+                Finding(
+                    rule_id="OCG-PY-001",
+                    severity="high",
+                    category="execution",
+                    file=rel_path,
+                    line=lineno,
+                    title=f"Dangerous dynamic Python `{func_name}()` call",
+                    evidence=snippet,
+                    remediation="Replace dynamic eval/exec with ast.literal_eval or explicit dispatch.",
+                    cwe="CWE-95",
+                )
+            )
+        elif func_name in {"os.system", "os.popen"}:
+            findings.append(
+                Finding(
+                    rule_id="OCG-PY-002",
+                    severity="high",
+                    category="execution",
+                    file=rel_path,
+                    line=lineno,
+                    title=f"Shell command execution via `{func_name}()`",
+                    evidence=snippet,
+                    remediation="Use subprocess.run([...], shell=False) with an explicit argument list.",
+                    cwe="CWE-78",
+                )
+            )
+        elif func_name.startswith("subprocess."):
+            for kw in node.keywords:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    findings.append(
+                        Finding(
+                            rule_id="OCG-PY-003",
+                            severity="high",
+                            category="execution",
+                            file=rel_path,
+                            line=lineno,
+                            title=f"`{func_name}(..., shell=True)` enables shell injection",
+                            evidence=snippet,
+                            remediation="Pass an argument list with shell=False.",
+                            cwe="CWE-78",
+                        )
+                    )
+        elif func_name in {"pickle.loads", "pickle.load"}:
+            findings.append(
+                Finding(
+                    rule_id="OCG-PY-004",
+                    severity="high",
+                    category="deserialization",
+                    file=rel_path,
+                    line=lineno,
+                    title=f"Unsafe deserialization via `{func_name}()`",
+                    evidence=snippet,
+                    remediation="Use JSON or a schema-validated format instead of pickle on untrusted data.",
+                    cwe="CWE-502",
+                )
+            )
+        elif func_name == "yaml.load":
+            has_safe_loader = any(
+                kw.arg == "Loader"
+                and isinstance(kw.value, (ast.Name, ast.Attribute))
+                and "Safe" in (kw.value.id if isinstance(kw.value, ast.Name) else kw.value.attr)
+                for kw in node.keywords
+            )
+            if not has_safe_loader:
+                findings.append(
+                    Finding(
+                        rule_id="OCG-PY-005",
+                        severity="high",
+                        category="deserialization",
+                        file=rel_path,
+                        line=lineno,
+                        title="Unsafe `yaml.load()` without SafeLoader",
+                        evidence=snippet,
+                        remediation="Use yaml.safe_load() instead of yaml.load().",
+                        cwe="CWE-502",
+                    )
+                )
+    return findings
+
+
+def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> list[Finding]:
+    findings: list[Finding] = []
+    lines = text.splitlines()
+    has_prt = False
+    for idx, line in enumerate(lines, start=1):
+        if allowed_lines is not None and idx not in allowed_lines:
+            continue
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+
+        if re.search(r"\bpull_request_target\b", line):
+            has_prt = True
+            findings.append(
+                Finding(
+                    rule_id="OCG-CI-001",
+                    severity="high",
+                    category="ci-cd",
+                    file=rel_path,
+                    line=idx,
+                    title="Workflow uses privileged `pull_request_target` trigger",
+                    evidence=stripped[:140],
+                    remediation="Use `pull_request` unless strictly necessary, and never checkout untrusted PR head code under `pull_request_target`.",
+                    cwe="CWE-269",
+                )
+            )
+        if re.search(r"\bpermissions:\s*write-all\b", line):
+            findings.append(
+                Finding(
+                    rule_id="OCG-CI-002",
+                    severity="high",
+                    category="ci-cd",
+                    file=rel_path,
+                    line=idx,
+                    title="Overly broad `permissions: write-all` in GitHub Actions",
+                    evidence=stripped[:140],
+                    remediation="Scope workflow permissions to least privilege (e.g., `contents: read`).",
+                    cwe="CWE-250",
+                )
+            )
+        if GHA_UNTRUSTED_EXPR.search(line):
+            findings.append(
+                Finding(
+                    rule_id="OCG-CI-003",
+                    severity="critical",
+                    category="ci-cd",
+                    file=rel_path,
+                    line=idx,
+                    title="Untrusted GitHub event expression interpolated in workflow",
+                    evidence=stripped[:140],
+                    remediation="Pass untrusted event fields through an intermediate `env:` variable instead of `${{ ... }}` inside `run:`.",
+                    cwe="CWE-78",
+                )
+            )
+        m = GHA_USES_RE.match(line)
+        if m:
+            action_ref, tag = m.group(1), m.group(2)
+            if not action_ref.startswith("./") and not SHA40_RE.match(tag) and not action_ref.startswith("actions/"):
+                findings.append(
+                    Finding(
+                        rule_id="OCG-CI-004",
+                        severity="medium",
+                        category="supply-chain",
+                        file=rel_path,
+                        line=idx,
+                        title=f"Third-party GitHub Action `{action_ref}@{tag}` not pinned to a full commit SHA",
+                        evidence=stripped[:140],
+                        remediation="Pin third-party actions to an immutable 40-character commit SHA.",
+                        cwe="CWE-829",
+                    )
+                )
+    if has_prt and "github.event.pull_request.head" in text:
+        findings.append(
+            Finding(
+                rule_id="OCG-CI-005",
+                severity="critical",
+                category="ci-cd",
+                file=rel_path,
+                line=1,
+                title="`pull_request_target` combined with PR head ref checkout (pwn-request)",
+                evidence="pull_request_target + github.event.pull_request.head",
+                remediation="Never check out and execute untrusted fork code in a `pull_request_target` workflow.",
+                cwe="CWE-269",
+            )
+        )
+    return findings
+
+
+def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
+    findings: list[Finding] = []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return findings
+    scripts = data.get("scripts")
+    if not isinstance(scripts, dict):
+        return findings
+    for hook in ("preinstall", "install", "postinstall", "prepare"):
+        cmd = scripts.get(hook)
+        if not isinstance(cmd, str):
+            continue
+        if re.search(r"\b(?:curl|wget|bash|sh\s+-c|powershell|nc|base64|eval|node\s+-e)\b", cmd, re.IGNORECASE):
+            findings.append(
+                Finding(
+                    rule_id="OCG-SUPPLY-001",
+                    severity="critical",
+                    category="supply-chain",
+                    file=rel_path,
+                    line=1,
+                    title=f"Suspicious npm `{hook}` lifecycle hook executes shell/network commands",
+                    evidence=f'"{hook}": "{cmd[:120]}"',
+                    remediation="Remove network or shell execution from install lifecycle hooks.",
+                    cwe="CWE-829",
+                )
+            )
+    return findings
+
+
+def scan_file(rel_path: str, text: str, allowed_lines: set[int] | None = None) -> list[Finding]:
+    """Run all deterministic OpenCopilot Guard rules against a single file."""
+    findings: list[Finding] = []
+    lines = text.splitlines()
+
+    for idx, line in enumerate(lines, start=1):
+        if allowed_lines is not None and idx not in allowed_lines:
+            continue
+
+        if any(ch in BIDI_CHARS for ch in line):
+            findings.append(
+                Finding(
+                    rule_id="OCG-EXEC-004",
+                    severity="critical",
+                    category="obfuscation",
+                    file=rel_path,
+                    line=idx,
+                    title="Trojan Source bidirectional Unicode control character detected",
+                    evidence=repr(line[:120]),
+                    remediation="Remove invisible Unicode bidi control characters from source files.",
+                    cwe="CWE-116",
+                )
+            )
+
+        # Avoid self-matching regex rule definitions in scanner/firewall source files
+        is_regex_def = "re.compile(" in line
+
+        for rule_id, sev, pat, title, rem in SECRET_PATTERNS:
+            if not is_regex_def and pat.search(line):
+                findings.append(
+                    Finding(
+                        rule_id=rule_id,
+                        severity=sev,
+                        category="secrets",
+                        file=rel_path,
+                        line=idx,
+                        title=title,
+                        evidence="[redacted matching secret pattern]",
+                        remediation=rem,
+                        cwe="CWE-798",
+                    )
+                )
+
+        for rule_id, sev, cat, pat, title, rem, cwe in CODE_PATTERNS:
+            if not is_regex_def and pat.search(line):
+                findings.append(
+                    Finding(
+                        rule_id=rule_id,
+                        severity=sev,
+                        category=cat,
+                        file=rel_path,
+                        line=idx,
+                        title=title,
+                        evidence=line.strip()[:140],
+                        remediation=rem,
+                        cwe=cwe,
+                    )
+                )
+
+    norm = rel_path.replace("\\", "/")
+    if norm.endswith(".py"):
+        findings.extend(_scan_python_ast(rel_path, text, allowed_lines))
+    if ".github/workflows/" in norm and norm.endswith((".yml", ".yaml")):
+        findings.extend(_scan_workflow(rel_path, text, allowed_lines))
+    if norm.endswith("package.json"):
+        findings.extend(_scan_package_json(rel_path, text))
+
+    return findings
+
+
+def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int]]:
+    """Return {rel_path: {added_line_numbers}} for a git diff range."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "diff", "-U0", diff_range],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"git diff failed ({proc.returncode}): {proc.stderr.strip()}")
+
+    added: dict[str, set[int]] = {}
+    cur_file: str | None = None
+    cur_line = 0
+    for raw in proc.stdout.splitlines():
+        if raw.startswith("+++ b/"):
+            cur_file = raw[6:]
+            added.setdefault(cur_file, set())
+        elif raw.startswith("@@ "):
+            m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
+            if m:
+                cur_line = int(m.group(1))
+        elif cur_file and raw.startswith("+") and not raw.startswith("+++"):
+            added[cur_file].add(cur_line)
+            cur_line += 1
+    return added
+
+
+def scan_repository(
+    root: str | Path,
+    *,
+    diff_range: str | None = None,
+    llm_url: str | None = None,
+    llm_model: str = "aitherzeal-35b",
+    llm_api_key: str | None = None,
+) -> dict:
+    """Scan a repository (or git diff range) and return a structured report."""
+    repo_root = Path(root).resolve()
+    findings: list[Finding] = []
+    scanned_files = 0
+
+    if diff_range:
+        diff_map = _git_diff_added_lines(repo_root, diff_range)
+        targets: Iterable[tuple[Path, str, set[int] | None]] = [
+            (repo_root / rel, rel, lines)
+            for rel, lines in diff_map.items()
+            if lines and (repo_root / rel).is_file()
+        ]
+    else:
+        file_list: list[tuple[Path, str, set[int] | None]] = []
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            for fn in filenames:
+                fp = Path(dirpath) / fn
+                rel = str(fp.relative_to(repo_root)).replace("\\", "/")
+                file_list.append((fp, rel, None))
+        targets = file_list
+
+    for fp, rel, allowed in targets:
+        if not _is_text_file(fp):
+            continue
+        try:
+            text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        scanned_files += 1
+        findings.extend(scan_file(rel, text, allowed_lines=allowed))
+
+    # Optional local-LLM semantic review (zero mandatory cloud call)
+    llm_summary = None
+    if llm_url and findings:
+        llm_summary = _run_local_llm_triage(
+            findings[:12],
+            llm_url=llm_url,
+            model=llm_model,
+            api_key=llm_api_key,
+        )
+
+    counts = {sev: 0 for sev in ("critical", "high", "medium", "low", "info")}
+    for f in findings:
+        counts[f.severity] = counts.get(f.severity, 0) + 1
+
+    return {
+        "scanner": "opencopilot-guard",
+        "root": str(repo_root),
+        "diff_range": diff_range,
+        "scanned_files": scanned_files,
+        "finding_count": len(findings),
+        "counts": counts,
+        "findings": [f.to_dict() for f in findings],
+        "llm_triage": llm_summary,
+    }
+
+
+def _run_local_llm_triage(
+    findings: list[Finding],
+    *,
+    llm_url: str,
+    model: str,
+    api_key: str | None = None,
+) -> str | None:
+    payload = {
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": 400,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a concise AppSec reviewer. Summarize the highest-risk findings and exact fixes in 5 bullet points.",
+            },
+            {
+                "role": "user",
+                "content": json.dumps([f.to_dict() for f in findings]),
+            },
+        ],
+    }
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(
+        f"{llm_url.rstrip('/')}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data["choices"][0]["message"]["content"]
+    except Exception:
+        return None
+
+
+def exceeds_threshold(report: dict, fail_on: str) -> bool:
+    if fail_on == "none":
+        return False
+    min_rank = SEVERITY_RANK.get(fail_on, 3)
+    return any(SEVERITY_RANK.get(f["severity"], 0) >= min_rank for f in report.get("findings", []))
+
+
+def render_sarif(report: dict) -> dict:
+    """Render findings as SARIF 2.1.0 for native GitHub Code Scanning upload."""
+    sarif_level = {"critical": "error", "high": "error", "medium": "warning", "low": "note", "info": "note"}
+    rules_seen: dict[str, dict] = {}
+    results = []
+    for f in report.get("findings", []):
+        rid = f["rule_id"]
+        if rid not in rules_seen:
+            rules_seen[rid] = {
+                "id": rid,
+                "name": f["title"],
+                "shortDescription": {"text": f["title"]},
+                "help": {"text": f["remediation"]},
+                "properties": {"security-severity": "9.0" if f["severity"] == "critical" else "7.5" if f["severity"] == "high" else "5.0"},
+            }
+        results.append(
+            {
+                "ruleId": rid,
+                "level": sarif_level.get(f["severity"], "warning"),
+                "message": {"text": f"{f['title']} — {f['remediation']}"},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": f["file"]},
+                            "region": {"startLine": max(1, int(f["line"]))},
+                        }
+                    }
+                ],
+            }
+        )
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "OpenCopilot Guard",
+                        "informationUri": "https://opencopilot.dev/guard",
+                        "rules": list(rules_seen.values()),
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+
+
+def render_markdown(report: dict) -> str:
+    counts = report["counts"]
+    lines = [
+        "### OpenCopilot Guard — Autonomous Security Scan",
+        f"Scanned **{report['scanned_files']}** files · **{report['finding_count']}** findings "
+        f"(`{counts['critical']}` critical, `{counts['high']}` high, `{counts['medium']}` medium, `{counts['low']}` low)",
+        "",
+    ]
+    if not report["findings"]:
+        lines.append("All clear — zero security findings.")
+    else:
+        lines.append("| Severity | Rule | Location | Finding | Fix |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for f in report["findings"][:50]:
+            lines.append(
+                f"| `{f['severity'].upper()}` | `{f['rule_id']}` | `{f['file']}:{f['line']}` | {f['title']} | {f['remediation']} |"
+            )
+    if report.get("llm_triage"):
+        lines.extend(["", "#### Local LLM Semantic Triage", report["llm_triage"]])
+    return "\n".join(lines)

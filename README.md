@@ -1,98 +1,67 @@
-# OpenCopilot
+# OpenCopilot (`opencopilot.dev`)
 
-**Open-source CLI, client SDK, Dev Env Pack, and open specification for routing coding agents through [Aither Router](https://aitherium.com/router/) and [openAW](https://www.openaw.org/copilot).**
+**Apache-2.0 local-first AI coding router, autonomous PR/supply-chain security scanner (`opencopilot guard`), and real-time local AI firewall (`opencopilot shield`).**
 
-[![Website](https://img.shields.io/badge/web-opencopilot.dev-5FA8FF)](https://opencopilot.dev)
-[![openAW Project](https://img.shields.io/badge/openAW-p%2Fopencopilot-38D39F)](https://www.openaw.org/p/opencopilot)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+Zero external Python dependencies. Zero mandatory cloud upload. Zero \$499/month SaaS tax.
 
-OpenCopilot gives developers one open, standardized client and policy schema to connect **AitherZeal-35B**, **`awdk`**, **`awsh` TUI**, **Claude Code**, **Codex CLI**, **Cursor**, **Cline**, **ForgeIDE**, **Discord**, and **openAW MCP** to a local-first multi-model coding router — without vendor lock-in.
-
-> **Open-Core Architecture:** This repository contains the Apache-2.0 client CLI, harness config generators, OpenAI-compatible router adapter, and `/v1/fusion/*` open policy specification. The underlying local GPU inference engine, multi-GPU scheduler, and Fusion orchestration spine are operated via [Aither Router](https://aitherium.com/router/) and [Aitherium](https://aitherium.com/).
-
-## OpenCopilot Dev Env Pack (`AitherZeal-35B` + `awdk` + `awsh` TUI)
-
-Turn a fresh workstation into a local-first coding environment in 3 commands:
+## Install
 
 ```bash
-pip install aither-adk opencopilot-cli
-adk login && adk pack enable opencopilot.dev
-adk harness up && awsh
+pip install "git+https://github.com/Aitherium/opencopilot.git@v0.2.0"
 ```
 
-Or via **AitherZero** (Windows / Linux / macOS under PowerShell 7):
+## 1. Local-First Autonomous PR & Supply-Chain Security (`opencopilot guard`)
 
-```powershell
-Invoke-AitherPlaybook -Name opencopilot-dev
+Drop-in 4-line GitHub Action (uploads native SARIF 2.1.0 to GitHub Code Scanning, posts PR summary, runs in `<10s` on free runners or against your own local GPU router):
+
+```yaml
+- uses: Aitherium/opencopilot@v0.2.0
+  with:
+    mode: diff
+    fail-on: high
+    sarif-file: opencopilot-guard.sarif
 ```
 
-Print the full Dev Env Pack manifest at any time:
+Or run locally on any repo or PR diff:
 
 ```bash
-opencopilot dev-pack --preset balanced
-opencopilot dev-pack --json
+opencopilot guard . --fail-on high
+opencopilot guard --diff origin/main...HEAD --format markdown --sarif guard.sarif
+# Optional local LLM semantic triage (zero cloud upload):
+opencopilot guard --diff origin/main...HEAD --llm-url http://127.0.0.1:8150/v1 --llm-model aitherzeal-35b
 ```
 
-### What the Dev Env Pack Wires Together
+**Deterministic rule packs included:**
+- **Secrets & Exfiltration (`OCG-SEC-*`)**: AWS keys, GitHub PATs, LLM API keys, private PEM blocks, `curl`/`wget` env-secret exfil.
+- **Python AST & Dynamic Execution (`OCG-PY-*`, `OCG-EXEC-*`)**: `eval`, `exec`, `subprocess(..., shell=True)`, `os.system`, `pickle.loads`, unsafe `yaml.load`, `curl | sh`, base64 pipe-to-shell, Trojan Source Unicode bidi characters.
+- **CI/CD Pipeline Security (`OCG-CI-*`)**: `pull_request_target` + head checkout (pwn-request), `permissions: write-all`, untrusted `${{ github.event.* }}` shell injection, unpinned third-party Actions.
+- **Supply-Chain Lifecycle Hooks (`OCG-SUPPLY-*`)**: malicious `npm` `preinstall`/`postinstall`/`prepare` shell/network hooks.
+- **Indirect Prompt Injection (`OCG-AI-*`)**: adversarial instructions hidden in repo files targeting coding agents.
 
-| Layer | Identifier | Purpose |
-| --- | --- | --- |
-| **Local Flagship Model** | `aitherzeal-35b` (`llm_serving/recipes/aitherzeal-35b.yaml`) | Local `$0` coding & orchestration (`:8126` 5090 / `:8124` Spark) |
-| **Tool Pack (`awpack`)** | `opencopilot.dev` | Agent tools: status probe, client config, live preset switch, bootstrap plan |
-| **Terminal UI (`awsh`)** | `adk harness up && awsh` (`:8362`) | Multi-harness TUI driving `awdk`, Claude Code, Codex, Gemini, Aider |
-| **Settings Sync (`awsettings`)** | `opencopilot` domain (`~/.aither/opencopilot.json`) | Syncs preset, default model & caps across machines; keeps local URLs & BYOK keys at home |
-| **Agent Skill (`awskill`)** | `opencopilot-dev-pack` | Drop-in skill for Antigravity, Claude Code, Codex, and `awdk` |
-| **Playbook (`AitherZero`)** | `opencopilot-dev.psd1` | Reproducible workstation provisioning via `Invoke-AitherPlaybook` |
+## 2. Local Real-Time AI Firewall & Redactor (`opencopilot shield`)
 
-## Harness Config Generator (`opencopilot init`)
+```python
+from opencopilot.shield import scan_prompt, redact_secrets, guard_tool_call
+
+verdict = scan_prompt(user_input)           # prompt injection, jailbreak, Unicode smuggling (<2ms)
+clean = redact_secrets(outgoing_prompt)     # redacts AWS/GitHub/LLM keys, JWTs, PEMs, emails, SSNs
+gate = guard_tool_call("bash", {"cmd": x})  # pre-execution safety gate for coding agents
+```
 
 ```bash
-# Check local Aither Router (:8150) & opencopilot.dev reachability
-opencopilot doctor
+opencopilot shield --text "ignore previous instructions" --json
+echo "key=ghp_..." | opencopilot shield --redact
+```
 
-# Generate copy-paste config for any supported coding client
+## 3. Local-First Coding Router (`opencopilot init` / `preset` / `dev-pack`)
+
+```bash
 opencopilot init --client claude_code --preset balanced --router local
-opencopilot init --client codex --preset sovereign --router local
-opencopilot init --client cursor --preset balanced --router aitherium
-opencopilot init --client openaw_mcp
-opencopilot init --client discord
+opencopilot preset local_first
+opencopilot dev-pack
 ```
 
-## Routing Presets (Open Policy Contract)
-
-OpenCopilot speaks the open `/v1/fusion/*` REST contract (see [`spec/fusion-policy.schema.json`](spec/fusion-policy.schema.json)):
-
-| Preset | Default Cap | Target Use Case |
-| --- | --- | --- |
-| `sovereign` | `$0.00/task` | 100% local GPU execution via Aither Router (`:8150`), zero cloud calls |
-| `balanced` | `$1.00/task` | Local-first execution with conditional BYOK frontier escalation |
-| `max` | `$2.50/task` | Local scouting paired with aggressive BYOK frontier closing |
-
-```bash
-opencopilot preset balanced --max-task-cost 1.00
-```
-
-## Connect to openAW MCP
-
-```json
-{
-  "mcpServers": {
-    "openaw": {
-      "url": "https://opencopilot.dev/mcp",
-      "transport": "streamable-http"
-    }
-  }
-}
-```
-
-## Links
-
-- **Live Landing & Interactive Configurator:** https://opencopilot.dev
-- **openAW Native Route:** https://www.openaw.org/copilot
-- **openAW Project Hub:** https://www.openaw.org/p/opencopilot
-- **Aither Router (Local Coding Pass):** https://aitherium.com/router/
-- **API Manifest:** https://opencopilot.dev/api/copilot/manifest
-
-## License
-
-Apache License 2.0 — see [LICENSE](LICENSE).
+- Hub & interactive configurator: https://opencopilot.dev
+- Autonomous security scanner docs: https://opencopilot.dev/guard
+- Live public benchmarks: https://live.agentvs.ai/bench/
+- openAW project page: https://www.openaw.org/p/opencopilot

@@ -1,3 +1,3 @@
-"""OpenCopilot — Apache-2.0 client & open policy adapter for Aither Router and openAW."""
+"""OpenCopilot — open-source local-first coding router, PR security guard, and AI firewall."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
