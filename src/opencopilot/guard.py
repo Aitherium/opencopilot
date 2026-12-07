@@ -425,11 +425,8 @@ def scan_file(rel_path: str, text: str, allowed_lines: set[int] | None = None) -
                 )
             )
 
-        # Avoid self-matching regex rule definitions in scanner/firewall source files
-        is_regex_def = "re.compile(" in line
-
         for rule_id, sev, pat, title, rem in SECRET_PATTERNS:
-            if not is_regex_def and pat.search(line):
+            if pat.search(line):
                 findings.append(
                     Finding(
                         rule_id=rule_id,
@@ -445,7 +442,7 @@ def scan_file(rel_path: str, text: str, allowed_lines: set[int] | None = None) -
                 )
 
         for rule_id, sev, cat, pat, title, rem, cwe in CODE_PATTERNS:
-            if not is_regex_def and pat.search(line):
+            if pat.search(line):
                 findings.append(
                     Finding(
                         rule_id=rule_id,
@@ -471,10 +468,27 @@ def scan_file(rel_path: str, text: str, allowed_lines: set[int] | None = None) -
     return findings
 
 
+_GIT_DIFF_RANGE_RE = re.compile(
+    r"^[A-Za-z0-9_./~^@][A-Za-z0-9_./~^@-]*(?:\.\.\.?[A-Za-z0-9_./~^@][A-Za-z0-9_./~^@-]*)?$"
+)
+
+
+def _validate_diff_range(diff_range: str) -> str:
+    """Validate a git diff ref/range to prevent git CLI option injection."""
+    if not isinstance(diff_range, str) or not diff_range:
+        raise ValueError("diff_range must be a non-empty git ref or range")
+    if diff_range.startswith("-"):
+        raise ValueError(f"Invalid git diff_range (leading '-' not allowed): {diff_range!r}")
+    if not _GIT_DIFF_RANGE_RE.match(diff_range):
+        raise ValueError(f"Invalid git diff_range: {diff_range!r}")
+    return diff_range
+
+
 def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int]]:
     """Return {rel_path: {added_line_numbers}} for a git diff range."""
+    safe_range = _validate_diff_range(diff_range)
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "-U0", diff_range],
+        ["git", "-C", str(repo_root), "diff", "-U0", safe_range, "--"],
         capture_output=True,
         text=True,
         check=False,
