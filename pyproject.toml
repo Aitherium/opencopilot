@@ -3,8 +3,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "opencopilot-cli"
-version = "0.2.1"
+name = "openaw-copilot"
+version = "0.2.2"
 description = "Open-source local-first AI coding router, autonomous PR/supply-chain security guard, and AI firewall (opencopilot.dev)"
 readme = "README.md"
 license = { text = "Apache-2.0" }

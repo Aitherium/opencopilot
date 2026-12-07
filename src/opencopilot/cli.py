@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
             "awskill": "opencopilot-dev-pack",
             "aitherzero_playbook": "Invoke-AitherPlaybook -Name opencopilot-dev",
             "quickstart": [
-                "pip install aither-adk opencopilot-cli",
+                "pip install awdk openaw-copilot",
                 "adk login && adk pack enable opencopilot.dev",
                 f"opencopilot preset {args.preset}",
                 "adk harness up && awsh",

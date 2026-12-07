@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/opencopilot-cli
+      url: https://pypi.org/p/openaw-copilot
     permissions:
       id-token: write
       contents: read
