@@ -179,7 +179,7 @@ def _http_json(
     api_key: str | None = None,
     timeout: float = 8.0,
 ) -> tuple[int, dict[str, Any]]:
-    headers = {"Accept": "application/json", "User-Agent": "openaw-copilot/0.2.2"}
+    headers = {"Accept": "application/json", "User-Agent": "openaw-copilot/0.3.0"}
     data: bytes | None = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
