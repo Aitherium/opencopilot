@@ -169,6 +169,17 @@ def render_client_config(
         )
         return {"client": client, "filename": "shell (awdk CLI)", "snippet": snippet}
 
+    if client == "awsh":
+        snippet = "\n".join(
+            [
+                f'export AITHER_ROUTER_URL="{base_url}"',
+                f'export AITHER_FUSION_PRESET="{preset}"',
+                'export AITHER_COGNITIVE_BRICKS="awpredict,awm,awgraph,awrepl,awrecurse,awgit,awrise,microsec,awneuron"',
+                "awsh --toolsets aitheros,aw_stack",
+            ]
+        )
+        return {"client": client, "filename": "shell (awsh TUI)", "snippet": snippet}
+
     raise ValueError(f"Unsupported client '{client}'")
 
 

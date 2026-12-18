@@ -30,6 +30,28 @@
       "type": "string",
       "enum": ["none", "openrouter", "openai", "anthropic", "deepseek"],
       "description": "Optional user-supplied cloud escalation provider"
+    },
+    "cognitive_bricks": {
+      "type": "array",
+      "description": "Enabled cognitive, world-model, swarm, and MicroSec bricks",
+      "items": {
+        "type": "string",
+        "enum": [
+          "awpredict",
+          "awm",
+          "awgraph",
+          "awrepl",
+          "awrecurse",
+          "awgit",
+          "awrise",
+          "awroutine",
+          "microsec",
+          "awneuron",
+          "awmodel",
+          "awharness",
+          "awengine"
+        ]
+      }
     }
   },
   "additionalProperties": false
