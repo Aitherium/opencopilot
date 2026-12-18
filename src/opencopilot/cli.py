@@ -9,6 +9,7 @@ import sys
 
 from . import __version__
 from .bricks import (
+    attest_latest_receipt,
     install_command,
     list_receipts,
     microsec_triage,
@@ -84,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         nargs="?",
         default="status",
-        choices=["status", "install-cmd", "triage", "run", "verify", "receipts"],
+        choices=["status", "install-cmd", "triage", "run", "verify", "receipts", "attest"],
     )
     p_bricks.add_argument("--brick", default="", help="Target brick name for 'run' (supports awroutine alias)")
     p_bricks.add_argument("--subaction", default="status", help="Subcommand to pass to the brick")
@@ -250,6 +251,15 @@ def main(argv: list[str] | None = None) -> int:
                     verdict = item.get("verdict") or (item.get("result") or {}).get("verdict") or "UNKNOWN"
                     goal = item.get("goal") or (item.get("result") or {}).get("title") or ""
                     print(f"  - {rid} [{verdict}] {goal}")
+            return 0 if res.get("ok") else 1
+        if args.action == "attest":
+            res = attest_latest_receipt()
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            elif res.get("ok"):
+                print(res["markdown"])
+            else:
+                print(res.get("error") or "No signed verification receipts found")
             return 0 if res.get("ok") else 1
         if args.action == "verify":
             if not args.candidates_json:
