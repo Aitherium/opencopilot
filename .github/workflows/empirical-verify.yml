@@ -1,0 +1,33 @@
+name: Empirical PR Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  empirical-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install OpenCopilot editable
+        run: python3 -m pip install -e .
+      - name: Run OpenCopilot Empirical PR Verification Action
+        id: verify_pr
+        uses: ./.github/actions/verify-pr
+        with:
+          path: "."
+          fail-on: "critical"
+          candidates-json: '[{"id":"opencopilot_guard_smoke","title":"OpenCopilot guard & CLI smoke check","python_probe":"from opencopilot.cli import build_parser; from opencopilot.guard import scan_repository; assert build_parser() is not None and scan_repository(\".\") is not None"}]'
+          enable-fuzz: "false"
+      - name: Dogfood Guard, Branch Pruning Tree & Attestation CLI
+        run: |
+          opencopilot guard . --fail-on critical --format markdown
+          opencopilot bricks verify --cwd . --goal "Dogfood OpenCopilot empirical verification" --candidates-json '[{"id":"cli_tree_smoke","title":"CLI branch pruning tree check","python_probe":"from opencopilot.cli import build_parser; assert build_parser() is not None"}]' --tree
+          opencopilot bricks attest --json || true
