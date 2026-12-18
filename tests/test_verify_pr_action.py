@@ -8,6 +8,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ACTION_PATH = REPO_ROOT / ".github" / "actions" / "verify-pr" / "action.yml"
 DOC_PATH = REPO_ROOT / "docs" / "verify-pr-action.md"
+WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "empirical-verify.yml"
 
 
 def _parse_action_yaml(text: str) -> dict[str, object]:
@@ -106,3 +107,34 @@ def test_verify_pr_action_docs_quickstart() -> None:
     assert "uses: Aitherium/opencopilot/.github/actions/verify-pr@main" in doc
     for field in ("path", "fail-on", "candidates-json", "enable-fuzz", "verdict", "attestation", "receipt-trailer"):
         assert field in doc
+
+
+def test_empirical_verify_workflow_dogfoods_verify_pr_action() -> None:
+    assert WORKFLOW_PATH.is_file(), f"Missing {WORKFLOW_PATH}"
+    text = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+    # Parse cleanly with PyYAML when available, else verify structural YAML keys
+    try:
+        import yaml  # type: ignore[import-not-found]
+
+        loaded = yaml.safe_load(text)
+        assert isinstance(loaded, dict)
+        assert loaded.get("name")
+        triggers = loaded.get("on", loaded.get(True))
+        assert isinstance(triggers, dict)
+        assert "pull_request" in triggers
+        assert "push" in triggers
+        jobs = loaded.get("jobs")
+        assert isinstance(jobs, dict) and len(jobs) >= 1
+    except ImportError:
+        assert re.search(r"^name:\s+\S+", text, re.MULTILINE)
+        assert re.search(r"^on:\s*$", text, re.MULTILINE)
+        assert "pull_request:" in text
+        assert "branches: [main]" in text
+        assert re.search(r"^jobs:\s*$", text, re.MULTILINE)
+
+    assert "uses: ./.github/actions/verify-pr" in text
+    assert "opencopilot guard" in text
+    assert "opencopilot bricks verify" in text
+    assert "--tree" in text
+    assert "opencopilot bricks attest" in text
