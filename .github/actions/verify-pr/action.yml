@@ -1,0 +1,201 @@
+name: "OpenCopilot Empirical PR Verification"
+description: "Run OpenCopilot Guard security checks, optional empirical candidate-future verification, and signed PR receipt attestation with native GitHub Step Summary output."
+author: "Aitherium"
+branding:
+  icon: "check-circle"
+  color: "blue"
+
+inputs:
+  path:
+    description: "Repository or directory path to verify"
+    required: false
+    default: "."
+  fail-on:
+    description: "Minimum guard severity to fail the workflow: critical, high, medium, low, none"
+    required: false
+    default: "high"
+  candidates-json:
+    description: "Optional JSON array (or path to a JSON file) of candidate futures for empirical verification via opencopilot bricks verify"
+    required: false
+    default: ""
+  enable-fuzz:
+    description: "Enable adversarial fuzzing during empirical verification ('true' or 'false')"
+    required: false
+    default: "false"
+
+outputs:
+  verdict:
+    description: "Overall PR verification verdict (PASS, VERIFIED_PASS, FAIL, TESTED_FAILED, REJECTED_MICROSEC)"
+    value: ${{ steps.verify.outputs.verdict }}
+  attestation:
+    description: "Markdown PR attestation summary"
+    value: ${{ steps.verify.outputs.attestation }}
+  receipt-trailer:
+    description: "Signed receipt git trailer (X-Aither-Verified-Receipt) when available"
+    value: ${{ steps.verify.outputs.receipt_trailer }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install openaw-copilot
+      shell: bash
+      env:
+        OCV_ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if ! command -v opencopilot >/dev/null 2>&1; then
+          python3 -m pip install --quiet openaw-copilot || python3 -m pip install --quiet "${OCV_ACTION_PATH}/../../.."
+        fi
+
+    - name: Run OpenCopilot Empirical PR Verification
+      id: verify
+      shell: bash
+      env:
+        OCV_PATH: ${{ inputs.path }}
+        OCV_FAIL_ON: ${{ inputs.fail-on }}
+        OCV_CANDIDATES_JSON: ${{ inputs.candidates-json }}
+        OCV_ENABLE_FUZZ: ${{ inputs.enable-fuzz }}
+      run: |
+        set -euo pipefail
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+
+        GUARD_MD="${TMP_DIR}/guard.md"
+        VERIFY_JSON="${TMP_DIR}/verify.json"
+        ATTEST_JSON="${TMP_DIR}/attest.json"
+        SUMMARY_MD="${TMP_DIR}/summary.md"
+
+        set +e
+        opencopilot guard "$OCV_PATH" --fail-on "$OCV_FAIL_ON" --format markdown > "$GUARD_MD"
+        GUARD_RC=$?
+        set -e
+
+        VERIFY_RC=0
+        if [ -n "${OCV_CANDIDATES_JSON}" ]; then
+          CANDIDATES_PAYLOAD="$OCV_CANDIDATES_JSON"
+          if [ -f "$OCV_CANDIDATES_JSON" ]; then
+            CANDIDATES_PAYLOAD="$(cat "$OCV_CANDIDATES_JSON")"
+          fi
+          VERIFY_ARGS=(bricks verify --cwd "$OCV_PATH" --candidates-json "$CANDIDATES_PAYLOAD" --json)
+          case "$(printf '%s' "$OCV_ENABLE_FUZZ" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes) VERIFY_ARGS+=(--fuzz) ;;
+          esac
+          set +e
+          opencopilot "${VERIFY_ARGS[@]}" > "$VERIFY_JSON"
+          VERIFY_RC=$?
+          set -e
+        fi
+
+        set +e
+        opencopilot bricks attest --json > "$ATTEST_JSON" 2>/dev/null
+        ATTEST_RC=$?
+        set -e
+
+        OCV_GUARD_MD="$GUARD_MD" \
+        OCV_VERIFY_JSON="$VERIFY_JSON" \
+        OCV_ATTEST_JSON="$ATTEST_JSON" \
+        OCV_SUMMARY_MD="$SUMMARY_MD" \
+        OCV_GUARD_RC="$GUARD_RC" \
+        OCV_VERIFY_RC="$VERIFY_RC" \
+        OCV_ATTEST_RC="$ATTEST_RC" \
+        python3 - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+
+        guard_md = Path(os.environ["OCV_GUARD_MD"]).read_text(encoding="utf-8", errors="replace").strip()
+        guard_rc = int(os.environ["OCV_GUARD_RC"])
+        verify_rc = int(os.environ["OCV_VERIFY_RC"])
+        attest_rc = int(os.environ["OCV_ATTEST_RC"])
+
+        verify_data = None
+        verify_path = Path(os.environ["OCV_VERIFY_JSON"])
+        if verify_path.is_file() and verify_path.stat().st_size > 0:
+            try:
+                verify_data = json.loads(verify_path.read_text(encoding="utf-8"))
+            except ValueError:
+                verify_data = None
+
+        attest_data = None
+        attest_path = Path(os.environ["OCV_ATTEST_JSON"])
+        if attest_rc == 0 and attest_path.is_file() and attest_path.stat().st_size > 0:
+            try:
+                parsed = json.loads(attest_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and parsed.get("ok"):
+                    attest_data = parsed
+            except ValueError:
+                attest_data = None
+
+        verdict = "PASS" if guard_rc == 0 else "FAIL"
+        verify_lines = []
+        if isinstance(verify_data, dict) and isinstance(verify_data.get("futures"), list):
+            futures = verify_data["futures"]
+            rec_id = str(verify_data.get("recommended_id") or "")
+            winner = next((f for f in futures if f.get("id") == rec_id), futures[0] if futures else None)
+            if isinstance(winner, dict) and winner.get("verdict"):
+                w_verdict = str(winner["verdict"])
+                verdict = w_verdict if guard_rc == 0 else "FAIL"
+            elif verify_rc != 0:
+                verdict = "TESTED_FAILED"
+
+            verify_lines.append("### Empirical Futures Verification")
+            verify_lines.append("")
+            verify_lines.append("| Candidate | Verdict | Prior | Posterior |")
+            verify_lines.append("| :--- | :--- | ---: | ---: |")
+            for item in futures:
+                cid = str(item.get("id") or "")
+                v = str(item.get("verdict") or "UNKNOWN")
+                prior = item.get("prior_prob")
+                post = item.get("posterior_prob")
+                prior_s = f"{float(prior):.2f}" if isinstance(prior, (int, float)) else "-"
+                post_s = f"{float(post):.2f}" if isinstance(post, (int, float)) else "-"
+                verify_lines.append(f"| `{cid}` | **{v}** | {prior_s} | {post_s} |")
+
+        receipt_trailer = ""
+        attest_md = ""
+        if attest_data:
+            receipt_trailer = str(attest_data.get("trailer") or "").strip()
+            attest_md = str(attest_data.get("markdown") or "").strip()
+
+        sections = [
+            "## OpenCopilot Empirical PR Verification",
+            "",
+            f"- **Verdict:** `{verdict}`",
+            f"- **Path:** `{os.environ.get('OCV_PATH', '.')}`",
+            f"- **Fail-On Severity:** `{os.environ.get('OCV_FAIL_ON', 'high')}`",
+        ]
+        if receipt_trailer:
+            sections.append(f"- **Receipt Trailer:** `{receipt_trailer}`")
+        if guard_md:
+            sections.extend(["", "### Security Guard", "", guard_md])
+        if verify_lines:
+            sections.extend(["", *verify_lines])
+        if attest_md:
+            sections.extend(["", "### Signed Attestation", "", attest_md])
+
+        summary = "\n".join(sections).strip() + "\n"
+        Path(os.environ["OCV_SUMMARY_MD"]).write_text(summary, encoding="utf-8")
+
+        step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if step_summary:
+            with open(step_summary, "a", encoding="utf-8") as fh:
+                fh.write(summary + "\n")
+
+        gh_output = os.environ.get("GITHUB_OUTPUT")
+        if gh_output:
+            delim = "OPENCOPILOT_ATTESTATION_EOF"
+            while delim in summary:
+                delim += "_X"
+            with open(gh_output, "a", encoding="utf-8") as fh:
+                fh.write(f"verdict={verdict}\n")
+                fh.write(f"receipt_trailer={receipt_trailer}\n")
+                fh.write(f"attestation<<{delim}\n{summary}{delim}\n")
+        PY
+
+        cat "$SUMMARY_MD"
+        if [ "$GUARD_RC" -ne 0 ]; then
+          exit "$GUARD_RC"
+        fi
+        if [ "$VERIFY_RC" -ne 0 ]; then
+          exit "$VERIFY_RC"
+        fi
