@@ -466,6 +466,130 @@ def list_receipts(limit: int = 20) -> dict[str, Any]:
     }
 
 
+def format_receipt_attestation(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Format a signed verification receipt into an ``X-Aither-Verified-Receipt`` trailer + Markdown proof block."""
+    if not isinstance(receipt, dict):
+        return {"ok": False, "error": "receipt must be a dict"}
+    tf = receipt.get("tested_future") if isinstance(receipt.get("tested_future"), dict) else {}
+    key_full = str(
+        receipt.get("key")
+        or receipt.get("receipt_key")
+        or receipt.get("id")
+        or receipt.get("future_id")
+        or "unknown"
+    ).strip()
+    receipt_id = key_full[:16]
+    sig_full = str(receipt.get("signature") or receipt.get("receipt_signature") or "").strip()
+    sig_prefix = sig_full[:16] if sig_full else "unsigned"
+    future_id = str(receipt.get("future_id") or tf.get("id") or receipt.get("id") or "unknown").strip()
+    verdict = str(receipt.get("verdict") or tf.get("verdict") or "UNKNOWN").strip()
+    posterior = _to_float(
+        receipt.get("posterior_prob") if receipt.get("posterior_prob") is not None else tf.get("posterior_prob")
+    )
+    prior = _to_float(receipt.get("prior_prob") if receipt.get("prior_prob") is not None else tf.get("prior_prob"))
+    post_val = posterior if posterior is not None else 0.0
+    goal = str(receipt.get("goal") or tf.get("title") or "").strip()
+    signer = str(receipt.get("signer") or "hmac-sha256").strip()
+    created_at = str(receipt.get("created_at") or "").strip()
+    sig_valid = receipt.get("signature_valid")
+
+    trailer = f"X-Aither-Verified-Receipt: {receipt_id}:{sig_prefix}"
+    winner_trailer = f"X-Aither-Future-Winner: {future_id} (posterior={post_val * 100.0:.1f}%, verdict={verdict})"
+    prob_cell = (
+        f"`{post_val * 100.0:.1f}%` (prior `{prior * 100.0:.1f}%`)"
+        if prior is not None
+        else f"`{post_val * 100.0:.1f}%`"
+    )
+
+    lines = [
+        "### Aither Empirical Verification Attestation",
+        "",
+        "| Field | Value |",
+        "| :--- | :--- |",
+        f"| **Goal** | {goal or '—'} |",
+        f"| **Future Winner** | `{future_id}` |",
+        f"| **Verdict** | `{verdict}` |",
+        f"| **Posterior Probability** | {prob_cell} |",
+        f"| **Signer** | `{signer}` |",
+        f"| **Receipt ID** | `{receipt_id}` |",
+        f"| **Signature Prefix** | `{sig_prefix}` |",
+    ]
+    if created_at:
+        lines.append(f"| **Recorded At** | `{created_at}` |")
+
+    worked = _short_items(receipt.get("what_worked") or tf.get("what_worked"), limit=4)
+    failed = _short_items(receipt.get("what_failed") or tf.get("what_failed"), limit=4)
+    if worked or failed:
+        lines.append("")
+        if worked:
+            lines.append(f"- **What worked:** {'; '.join(worked)}")
+        if failed:
+            lines.append(f"- **What failed:** {'; '.join(failed)}")
+
+    lines.extend(
+        [
+            "",
+            "```text",
+            trailer,
+            winner_trailer,
+            "```",
+        ]
+    )
+    markdown = "\n".join(lines)
+    return {
+        "ok": True,
+        "receipt_id": receipt_id,
+        "signature_prefix": sig_prefix,
+        "signature_valid": sig_valid,
+        "future_id": future_id,
+        "verdict": verdict,
+        "posterior_prob": round(post_val, 4),
+        "goal": goal,
+        "signer": signer,
+        "created_at": created_at,
+        "trailer": trailer,
+        "trailers": [trailer, winner_trailer],
+        "markdown": markdown,
+        "receipt": receipt,
+    }
+
+
+def attest_latest_receipt(*, ledger_path: str | Path | None = None) -> dict[str, Any]:
+    """Read the latest signed receipt from the JSONL ledger and format its attestation proof."""
+    if ledger_path is not None:
+        lpath = Path(ledger_path).expanduser()
+    else:
+        env_ledger = (os.environ.get("AITHER_RECEIPT_LEDGER") or "").strip()
+        lpath = Path(env_ledger).expanduser() if env_ledger else (Path.home() / ".aither" / "receipts" / "ledger.jsonl")
+
+    latest: dict[str, Any] | None = None
+    if lpath.is_file():
+        try:
+            for line in lpath.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    latest = obj
+        except OSError as exc:
+            return {"ok": False, "ledger_path": str(lpath), "error": str(exc)}
+
+    if latest is None:
+        return {
+            "ok": False,
+            "ledger_path": str(lpath),
+            "error": f"No signed verification receipts found in {lpath}",
+        }
+
+    att = format_receipt_attestation(latest)
+    att["ledger_path"] = str(lpath)
+    return att
+
+
 def verify_futures(
     goal: str,
     candidates: list[dict[str, Any]],

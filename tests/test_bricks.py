@@ -10,6 +10,7 @@ from unittest import mock
 from opencopilot.bricks import (
     COGNITIVE_BRICKS,
     canonical_brick,
+    format_receipt_attestation,
     microsec_triage,
     probe_bricks,
     render_pruning_tree,
@@ -243,3 +244,67 @@ def test_cli_bricks_receipts_json(capsys: object, tmp_path: Path, monkeypatch: o
     assert out["count"] == 2
     assert out["receipts"][0]["future_id"] == "f2"
     assert out["receipts"][1]["future_id"] == "f1"
+
+
+def test_format_receipt_attestation_and_cli_bricks_attest(
+    capsys: object, tmp_path: Path, monkeypatch: object
+) -> None:
+    receipt = {
+        "key": "0123456789abcdef1122334455667788",
+        "future_id": "hardened_resolve",
+        "goal": "Confine user asset paths safely",
+        "verdict": "VERIFIED_PASS",
+        "posterior_prob": 0.96,
+        "signer": "awseal+hmac-sha256",
+        "signature": "abcdef01234567899988776655443322",
+        "created_at": "2026-12-18T12:00:00+00:00",
+        "tested_future": {
+            "id": "hardened_resolve",
+            "prior_prob": 0.41,
+            "posterior_prob": 0.96,
+            "what_worked": ["python_probe exit=0", "adversarial_fuzz passed (10/10)"],
+            "what_failed": [],
+        },
+    }
+    att = format_receipt_attestation(receipt)
+    assert att["ok"] is True
+    assert att["trailer"] == "X-Aither-Verified-Receipt: 0123456789abcdef:abcdef0123456789"
+    assert "### Aither Empirical Verification Attestation" in att["markdown"]
+    assert att["trailer"] in att["markdown"]
+    assert "hardened_resolve" in att["markdown"]
+    assert "adversarial_fuzz passed (10/10)" in att["markdown"]
+
+    ledger = tmp_path / "ledger.jsonl"
+    ledger.write_text(
+        "\n".join(
+            [
+                json.dumps({"key": "older000000000000", "future_id": "old", "verdict": "TESTED_FAILED", "signature": "0000"}),
+                json.dumps(receipt),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AITHER_RECEIPT_LEDGER", str(ledger))  # type: ignore[attr-defined]
+
+    rc_md = main(["bricks", "attest"])
+    assert rc_md == 0
+    md_out = capsys.readouterr().out  # type: ignore[attr-defined]
+    assert "X-Aither-Verified-Receipt: 0123456789abcdef:abcdef0123456789" in md_out
+    assert "### Aither Empirical Verification Attestation" in md_out
+
+    rc_json = main(["bricks", "attest", "--json"])
+    assert rc_json == 0
+    j_out = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
+    assert j_out["ok"] is True
+    assert j_out["future_id"] == "hardened_resolve"
+    assert j_out["trailer"] == "X-Aither-Verified-Receipt: 0123456789abcdef:abcdef0123456789"
+    assert j_out["ledger_path"] == str(ledger)
+
+    # Missing ledger returns clean error exit code 1
+    monkeypatch.setenv("AITHER_RECEIPT_LEDGER", str(tmp_path / "missing.jsonl"))  # type: ignore[attr-defined]
+    rc_miss = main(["bricks", "attest", "--json"])
+    assert rc_miss == 1
+    miss_out = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
+    assert miss_out["ok"] is False
+    assert "No signed" in miss_out["error"]
