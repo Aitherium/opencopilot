@@ -7,9 +7,9 @@ Zero external Python dependencies. Zero mandatory cloud upload. Zero \$499/month
 ## Install
 
 ```bash
-pip install openaw-copilot  # v0.3.0 (Apache-2.0)
+pip install openaw-copilot  # v0.4.0 (Apache-2.0)
 # or from GitHub:
-pip install "git+https://github.com/Aitherium/opencopilot.git@v0.3.0"
+pip install "git+https://github.com/Aitherium/opencopilot.git@v0.4.0"
 ```
 
 ## 1. Local-First Autonomous PR & Supply-Chain Security (`opencopilot guard`)
@@ -17,7 +17,7 @@ pip install "git+https://github.com/Aitherium/opencopilot.git@v0.3.0"
 Drop-in 4-line GitHub Action (uploads native SARIF 2.1.0 to GitHub Code Scanning, posts PR summary, runs in `<10s` on free runners or against your own local GPU router):
 
 ```yaml
-- uses: Aitherium/opencopilot@v0.3.0
+- uses: Aitherium/opencopilot@v0.4.0
   with:
     mode: diff
     fail-on: high
@@ -59,7 +59,7 @@ echo "key=ghp_..." | opencopilot shield --redact
 
 ```bash
 opencopilot init --client claude_code --preset balanced --router local
-opencopilot preset local_first
+opencopilot preset sovereign
 opencopilot dev-pack
 ```
 

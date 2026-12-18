@@ -2,18 +2,20 @@
 
 Zero mandatory external dependencies. Probes and invokes the public Aither World
 cognitive bricks (``awpredict``, ``awm``, ``awgraph``, ``awrepl``, ``awrecurse``,
-``awgit``, ``awrise`` / ``awroutine``), zero-libc ``microsec`` (``awpatch`` /
-``awzeal-microsec``), ``awneuron`` swarms, and the ``awmodel`` / ``awharness`` /
-``awengine`` umbrellas.
+``awgit``, ``awrise`` / ``awroutine``, ``awseal``, ``awsettings``, ``awrouter``),
+zero-libc ``microsec`` (``awpatch`` / ``awzeal-microsec``), ``awneuron`` swarms,
+and the ``awmodel`` / ``awharness`` / ``awengine`` umbrellas.
 """
 
 from __future__ import annotations
 
+import http.client
 import importlib.metadata
 import importlib.util
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import tempfile
 import urllib.error
@@ -21,12 +23,21 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .client import _ssl_context_for_url, probe_router_8150
+
 BRICK_ALIASES: dict[str, str] = {
     "awroutine": "awrise",
     "routine": "awrise",
     "routines": "awrise",
     "aitherneuron": "awneuron",
+    "neurons": "awneuron",
     "aithermicrosec": "microsec",
+    "awzeal-microsec": "microsec",
+    "awpatch": "microsec",
+    "aither-router": "awrouter",
+    "router": "awrouter",
+    "settings": "awsettings",
+    "seal": "awseal",
 }
 
 #: (id, python_module, cli_candidates, role)
@@ -43,7 +54,40 @@ COGNITIVE_BRICKS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
     ("awmodel", "awmodel", ("awmodel",), "Unified World Model facade"),
     ("awharness", "awharness", ("awharness",), "Super agent harness umbrella"),
     ("awengine", "awengine", ("awengine",), "Unified World Engine (tick, continuity, dream)"),
+    ("awseal", "awseal", ("awseal",), "Ed25519 signing, verification, and receipt attestation"),
+    ("awsettings", "awsettings", ("awsettings",), "Typed configuration and settings registry"),
+    ("awrouter", "awrouter", ("awrouter", "aither-router"), "Local-first multi-model router and Fusion policy server"),
 )
+
+_PYPI_PUBLISHED_BRICKS: frozenset[str] = frozenset(
+    {
+        "awpredict",
+        "awm",
+        "awgraph",
+        "awrepl",
+        "awrecurse",
+        "awgit",
+        "awrise",
+        "awseal",
+        "awsettings",
+        "awrouter",
+    }
+)
+
+COGNITIVE_BRICK_SPECS: list[dict[str, Any]] = [
+    {
+        "id": bid,
+        "module": mod,
+        "clis": list(clis),
+        "role": role,
+        "pypi_published": bid in _PYPI_PUBLISHED_BRICKS,
+        "optional": bid not in _PYPI_PUBLISHED_BRICKS,
+        "pip_dist": bid if bid in _PYPI_PUBLISHED_BRICKS else "",
+    }
+    for bid, mod, clis, role in COGNITIVE_BRICKS
+]
+
+BRICK_METADATA: dict[str, dict[str, Any]] = {spec["id"]: dict(spec) for spec in COGNITIVE_BRICK_SPECS}
 
 
 def canonical_brick(name: str) -> str:
@@ -51,15 +95,49 @@ def canonical_brick(name: str) -> str:
     return BRICK_ALIASES.get(key, key)
 
 
-def install_command() -> str:
-    return (
-        "pip install awpredict awm awgraph awrepl awrecurse awgit awrise "
-        "awpatch awneuron awmodel awharness awengine"
-    )
+def install_command(*, include_optional: bool = False) -> str:
+    if include_optional:
+        pkgs = [spec["pip_dist"] or spec["module"] for spec in COGNITIVE_BRICK_SPECS]
+    else:
+        pkgs = [spec["pip_dist"] for spec in COGNITIVE_BRICK_SPECS if spec["pypi_published"] and spec["pip_dist"]]
+    return f"pip install {' '.join(pkgs)}"
+
+
+def install_plan() -> dict[str, Any]:
+    pypi_pkgs = [spec["pip_dist"] for spec in COGNITIVE_BRICK_SPECS if spec["pypi_published"] and spec["pip_dist"]]
+    optional_bricks = [
+        {
+            "id": spec["id"],
+            "module": spec["module"],
+            "clis": list(spec["clis"]),
+            "role": spec["role"],
+        }
+        for spec in COGNITIVE_BRICK_SPECS
+        if not spec["pypi_published"]
+    ]
+    return {
+        "ok": True,
+        "install_cmd": install_command(include_optional=False),
+        "pypi_packages": pypi_pkgs,
+        "optional_monorepo_bricks": optional_bricks,
+        "note": (
+            "Optional monorepo bricks (microsec/awpatch, awneuron, awmodel, awharness, awengine) "
+            "are not published on PyPI and are installed from the AitherOS monorepo or native binaries."
+        ),
+    }
+
+
+def _find_spec_safe(mod: str) -> bool:
+    try:
+        return importlib.util.find_spec(mod) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 def _dist_version(mod: str, dist: str) -> str:
     for cand in (dist, mod):
+        if not cand:
+            continue
         try:
             return importlib.metadata.version(cand)
         except importlib.metadata.PackageNotFoundError:
@@ -80,20 +158,60 @@ def probe_worldmodel_fast(timeout_s: float = 0.8) -> dict[str, Any]:
                 pass
     if not url:
         url = "http://127.0.0.1:8129"
+    health_url = f"{url}/health"
     try:
-        req = urllib.request.Request(f"{url}/health", headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        req = urllib.request.Request(health_url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout_s, context=_ssl_context_for_url(health_url)) as resp:
             body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not isinstance(body, dict):
+                body = {"raw": body}
             return {"ok": resp.status == 200 and bool(body.get("ok", True)), "url": url, **body}
-    except (OSError, ValueError, urllib.error.URLError) as exc:
+    except (
+        OSError,
+        ValueError,
+        urllib.error.URLError,
+        ssl.SSLError,
+        http.client.HTTPException,
+    ) as exc:
+        return {"ok": False, "url": url, "error": str(exc)}
+
+
+def _probe_awsh_daemon(timeout_s: float = 0.6) -> dict[str, Any]:
+    url = (os.environ.get("AITHER_AWSH_URL") or "").strip().rstrip("/") or "http://127.0.0.1:8362"
+    health_url = f"{url}/health"
+    try:
+        req = urllib.request.Request(health_url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout_s, context=_ssl_context_for_url(health_url)) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            body = json.loads(raw) if raw.strip() else {}
+            if not isinstance(body, dict):
+                body = {"raw": body}
+            return {"ok": (200 <= resp.status < 300) and bool(body.get("ok", True)), "url": url, **body}
+    except (
+        OSError,
+        ValueError,
+        urllib.error.URLError,
+        ssl.SSLError,
+        http.client.HTTPException,
+    ) as exc:
         return {"ok": False, "url": url, "error": str(exc)}
 
 
 def probe_bricks(*, probe_planes: bool = True) -> dict[str, Any]:
     bricks: dict[str, dict[str, Any]] = {}
     ready = 0
-    for bid, mod, clis, role in COGNITIVE_BRICKS:
-        mod_ok = importlib.util.find_spec(mod) is not None
+    pypi_ready = 0
+    pypi_total = 0
+    for spec in COGNITIVE_BRICK_SPECS:
+        bid = spec["id"]
+        mod = spec["module"]
+        clis = spec["clis"]
+        role = spec["role"]
+        pypi_pub = bool(spec["pypi_published"])
+        optional = bool(spec["optional"])
+        pip_dist = str(spec["pip_dist"])
+
+        mod_ok = _find_spec_safe(mod)
         cli_path = ""
         for exe in clis:
             found = shutil.which(exe)
@@ -103,27 +221,44 @@ def probe_bricks(*, probe_planes: bool = True) -> dict[str, Any]:
         is_ready = bool(mod_ok or cli_path)
         if is_ready:
             ready += 1
+        if pypi_pub:
+            pypi_total += 1
+            if is_ready:
+                pypi_ready += 1
         bricks[bid] = {
             "ready": is_ready,
             "importable": mod_ok,
-            "version": _dist_version(mod, bid) if mod_ok else "",
+            "version": _dist_version(mod, pip_dist or bid) if mod_ok else "",
             "cli": cli_path,
             "role": role,
+            "pypi_published": pypi_pub,
+            "optional": optional,
+            "pip_dist": pip_dist,
         }
     out: dict[str, Any] = {
         "ok": ready > 0,
         "ready_count": ready,
-        "total_count": len(COGNITIVE_BRICKS),
+        "total_count": len(COGNITIVE_BRICK_SPECS),
+        "pypi_ready_count": pypi_ready,
+        "pypi_total_count": pypi_total,
         "aliases": dict(BRICK_ALIASES),
         "install_cmd": install_command(),
         "bricks": bricks,
     }
     if probe_planes:
-        out["world_model_fast"] = probe_worldmodel_fast()
+        wm_fast = probe_worldmodel_fast()
+        router_plane = probe_router_8150(timeout=0.8)
+        awsh_plane = _probe_awsh_daemon(timeout_s=0.6)
+        out["world_model_fast"] = wm_fast
+        out["planes"] = {
+            "awwm_v2_fast": wm_fast,
+            "router": router_plane,
+            "awsh_daemon": awsh_plane,
+        }
     return out
 
 
-def microsec_triage(payload: str) -> dict[str, Any]:
+def microsec_triage(payload: str, *, upper_verdict: bool = False) -> dict[str, Any]:
     import re
 
     low = (payload or "").lower()
@@ -139,12 +274,14 @@ def microsec_triage(payload: str) -> dict[str, Any]:
         m = re.search(pat, low)
         if m:
             findings.append({"rule_id": rid, "matched": m.group(0)[:80], "severity": "high"})
+    raw_verdict = "block" if findings else "allow"
     return {
         "ok": len(findings) == 0,
-        "verdict": "block" if findings else "allow",
+        "tool": "microsec",
+        "verdict": raw_verdict.upper() if upper_verdict else raw_verdict,
         "findings": findings,
         "microsec_binary": shutil.which("awzeal-microsec") or shutil.which("awnix-microsec-verify") or "",
-        "awpatch_installed": importlib.util.find_spec("awpatch") is not None,
+        "awpatch_installed": _find_spec_safe("awpatch"),
     }
 
 
@@ -158,9 +295,24 @@ def run_brick(brick: str, action: str = "status", target: str = "") -> dict[str,
         }
     if canon == "awpredict" and action in ("status", "health"):
         return probe_worldmodel_fast()
-    exe = shutil.which(canon)
+    meta = BRICK_METADATA.get(canon)
+    cli_candidates = tuple(meta["clis"]) if meta else (canon,)
+    exe = ""
+    for cand in cli_candidates:
+        found = shutil.which(cand)
+        if found:
+            exe = found
+            break
     if not exe:
-        return {"ok": False, "brick": canon, "error": f"{canon} CLI not installed", "fix": f"pip install {canon}"}
+        if meta and not meta["pypi_published"]:
+            fix_hint = (
+                f"{canon} is an optional monorepo brick (not published on PyPI); "
+                f"install from the AitherOS monorepo or ensure {cli_candidates[0]} is on PATH"
+            )
+        else:
+            dist = meta["pip_dist"] if (meta and meta.get("pip_dist")) else canon
+            fix_hint = f"pip install {dist}"
+        return {"ok": False, "brick": canon, "error": f"{canon} CLI not installed", "fix": fix_hint}
     argv = [exe, action] + ([target] if target else [])
     try:
         proc = subprocess.run(
@@ -184,6 +336,21 @@ def run_brick(brick: str, action: str = "status", target: str = "") -> dict[str,
 
 
 _SANDBOX_SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", ".pytest_cache", "dist", "build"})
+
+_ANSI_RESET = "\033[0m"
+_ANSI_BOLD = "\033[1m"
+_ANSI_DIM = "\033[2m"
+_ANSI_RED = "\033[31m"
+_ANSI_GREEN = "\033[32m"
+_ANSI_YELLOW = "\033[33m"
+_ANSI_CYAN = "\033[36m"
+_ANSI_MAGENTA = "\033[35m"
+
+
+def _paint(text: str, *codes: str, use_ansi: bool) -> str:
+    if not use_ansi or not codes:
+        return text
+    return f"{''.join(codes)}{text}{_ANSI_RESET}"
 
 
 def _prob_bar(prob: float, width: int = 6) -> str:
@@ -221,6 +388,7 @@ def _render_tree_node(
     prefix: str,
     is_last: bool,
     recommended_ids: set[str],
+    use_ansi: bool,
     lines: list[str],
 ) -> None:
     connector = "└── " if is_last else "├── "
@@ -233,16 +401,21 @@ def _render_tree_node(
     is_blocked = verdict == "REJECTED_MICROSEC" or microsec == "BLOCK"
     is_pruned_voi = verdict == "PRUNED_LOW_VOI"
     is_pass = verdict == "VERIFIED_PASS"
+    is_failed = verdict in ("TESTED_FAILED", "FAILED", "ERROR")
     is_winner = nid in recommended_ids and not is_blocked and not is_pruned_voi
 
     if is_blocked:
-        badge = "[BLOCK] REJECTED_MICROSEC"
+        badge = _paint("[BLOCK]", _ANSI_BOLD, _ANSI_RED, use_ansi=use_ansi) + " " + _paint("REJECTED_MICROSEC", _ANSI_RED, use_ansi=use_ansi)
     elif is_pruned_voi:
-        badge = "PRUNED_LOW_VOI"
+        badge = _paint("PRUNED_LOW_VOI", _ANSI_DIM, _ANSI_YELLOW, use_ansi=use_ansi)
     elif is_pass:
-        badge = "VERIFIED_PASS ★ WINNER" if is_winner else "VERIFIED_PASS"
+        badge = _paint("VERIFIED_PASS", _ANSI_BOLD, _ANSI_GREEN, use_ansi=use_ansi)
+        if is_winner:
+            badge += " " + _paint("★ WINNER", _ANSI_BOLD, _ANSI_GREEN, use_ansi=use_ansi)
+    elif is_failed:
+        badge = _paint("TESTED_FAILED", _ANSI_YELLOW, use_ansi=use_ansi)
     else:
-        badge = verdict
+        badge = _paint(verdict, _ANSI_CYAN, use_ansi=use_ansi)
 
     prior = _to_float(node.get("prior_prob"))
     posterior = _to_float(node.get("posterior_prob"))
@@ -252,20 +425,27 @@ def _render_tree_node(
     if prior is not None or posterior is not None:
         p0 = prior if prior is not None else 0.0
         p1 = posterior if posterior is not None else p0
-        prob_seg = f" {_prob_bar(p1)} {p0:.2f}→{p1:.2f} ({p1 - p0:+.2f})"
+        bar = _prob_bar(p1)
+        bar_color = _ANSI_GREEN if is_pass else (_ANSI_RED if is_blocked else (_ANSI_DIM if is_pruned_voi else _ANSI_CYAN))
+        prob_seg = f" {_paint(bar, bar_color, use_ansi=use_ansi)} {p0:.2f}→{p1:.2f} ({p1 - p0:+.2f})"
     if voi is not None:
         prob_seg += f" voi={voi:.2f}"
 
-    cache_seg = " ⚡ cached" if node.get("cache_hit") else ""
-    label = f"{nid} ({title[:60]})" if (title and title != nid) else nid
+    cache_seg = ""
+    if node.get("cache_hit"):
+        cache_seg = " " + _paint("⚡ cached", _ANSI_BOLD, _ANSI_MAGENTA, use_ansi=use_ansi)
+
+    label = _paint(nid, _ANSI_BOLD, use_ansi=use_ansi)
+    if title and title != nid:
+        label += f" ({title[:60]})"
     lines.append(f"{prefix}{connector}{label} {badge}{prob_seg}{cache_seg}")
 
     worked = _short_items(node.get("what_worked"))
     failed = _short_items(node.get("what_failed"))
     if worked:
-        lines.append(f"{child_prefix}+ worked: {'; '.join(worked)}")
+        lines.append(f"{child_prefix}{_paint('+', _ANSI_GREEN, use_ansi=use_ansi)} worked: {'; '.join(worked)}")
     if failed:
-        lines.append(f"{child_prefix}- failed: {'; '.join(failed)}")
+        lines.append(f"{child_prefix}{_paint('-', _ANSI_RED, use_ansi=use_ansi)} failed: {'; '.join(failed)}")
 
     children = node.get("children")
     if isinstance(children, list) and children:
@@ -276,14 +456,26 @@ def _render_tree_node(
                 prefix=child_prefix,
                 is_last=idx == len(dict_children) - 1,
                 recommended_ids=recommended_ids,
+                use_ansi=use_ansi,
                 lines=lines,
             )
 
 
-def render_pruning_tree(dossier: dict[str, Any]) -> str:
-    """Render an empirical futures dossier as a clean Unicode Branch Pruning Tree."""
+def render_pruning_tree(
+    dossier: dict[str, Any] | list[dict[str, Any]],
+    *,
+    ansi: bool | None = False,
+    use_ansi: bool | None = None,
+) -> str:
+    """Render an empirical futures dossier as a clean Unicode/ANSI Branch Pruning Tree."""
+    if isinstance(dossier, list):
+        dossier = {"futures": [n for n in dossier if isinstance(n, dict)]}
     if not isinstance(dossier, dict):
         return ""
+
+    effective_ansi = use_ansi if use_ansi is not None else ansi
+    resolved_ansi = (not bool(os.environ.get("NO_COLOR"))) if effective_ansi is None else bool(effective_ansi)
+
     goal = str(dossier.get("goal") or "empirical future verification").strip()
     plane = str(dossier.get("wm_plane") or dossier.get("plane") or "local").strip()
     latency = _to_float(dossier.get("latency_ms"))
@@ -332,10 +524,13 @@ def render_pruning_tree(dossier: dict[str, Any]) -> str:
     if pruned_voi:
         meta_parts.append(f"pruned_voi={pruned_voi}")
 
-    cache_hdr = " ⚡ cached" if (dossier.get("cache_hit") or any(bool(n.get("cache_hit")) for n in nodes)) else ""
+    header_badge = ""
+    if dossier.get("cache_hit") or any(bool(n.get("cache_hit")) for n in nodes):
+        header_badge = " " + _paint("⚡ cached", _ANSI_BOLD, _ANSI_MAGENTA, use_ansi=resolved_ansi)
+
     lines = [
-        f"Future Pruning Tree — {goal}{cache_hdr}",
-        "  " + " | ".join(meta_parts),
+        f"{_paint('Future Pruning Tree', _ANSI_BOLD, _ANSI_CYAN, use_ansi=resolved_ansi)} — {goal}{header_badge}",
+        _paint("  " + " | ".join(meta_parts), _ANSI_DIM, use_ansi=resolved_ansi),
     ]
     for idx, node in enumerate(nodes):
         _render_tree_node(
@@ -343,13 +538,24 @@ def render_pruning_tree(dossier: dict[str, Any]) -> str:
             prefix="  ",
             is_last=idx == len(nodes) - 1,
             recommended_ids=recommended_ids,
+            use_ansi=resolved_ansi,
             lines=lines,
         )
     if rec_path:
-        lines.append(f"  Winner path: {' → '.join(rec_path)}")
+        lines.append(f"  {_paint('Winner path:', _ANSI_BOLD, _ANSI_GREEN, use_ansi=resolved_ansi)} {' → '.join(rec_path)}")
     elif rec_id:
-        lines.append(f"  Winner: {rec_id}")
+        lines.append(f"  {_paint('Winner:', _ANSI_BOLD, _ANSI_GREEN, use_ansi=resolved_ansi)} {rec_id}")
     return "\n".join(lines)
+
+
+def render_future_pruning_tree(
+    dossier: dict[str, Any] | list[dict[str, Any]],
+    *,
+    use_ansi: bool | None = None,
+    ansi: bool | None = None,
+) -> str:
+    """Alias for ``render_pruning_tree`` honoring ``NO_COLOR`` by default."""
+    return render_pruning_tree(dossier, ansi=ansi, use_ansi=use_ansi)
 
 
 def _copy_workspace_bounded(src_root: Path, dst_root: Path, *, max_files: int = 400, max_bytes: int = 16 * 1024 * 1024) -> None:
@@ -536,8 +742,18 @@ def format_receipt_attestation(receipt: dict[str, Any]) -> dict[str, Any]:
         ]
     )
     markdown = "\n".join(lines)
+    summary_parts = [
+        f"Verified receipt {receipt_id} [{verdict}]",
+        f"future={future_id} posterior={post_val * 100.0:.1f}%",
+        f"signer={signer}",
+    ]
+    if goal:
+        summary_parts.append(f"goal={goal[:100]}")
+    summary = " | ".join(summary_parts) + f"\n{trailer}\n{winner_trailer}"
     return {
         "ok": True,
+        "tool": "awmodel",
+        "action": "attest",
         "receipt_id": receipt_id,
         "signature_prefix": sig_prefix,
         "signature_valid": sig_valid,
@@ -549,17 +765,18 @@ def format_receipt_attestation(receipt: dict[str, Any]) -> dict[str, Any]:
         "created_at": created_at,
         "trailer": trailer,
         "trailers": [trailer, winner_trailer],
+        "summary": summary,
         "markdown": markdown,
         "receipt": receipt,
     }
 
 
 def attest_latest_receipt(*, ledger_path: str | Path | None = None) -> dict[str, Any]:
-    """Read the latest signed receipt from the JSONL ledger and format its attestation proof."""
+    """Read the latest signed receipt from the JSONL ledger (or ``awmodel``) and format its attestation proof."""
+    env_ledger = (os.environ.get("AITHER_RECEIPT_LEDGER") or "").strip()
     if ledger_path is not None:
         lpath = Path(ledger_path).expanduser()
     else:
-        env_ledger = (os.environ.get("AITHER_RECEIPT_LEDGER") or "").strip()
         lpath = Path(env_ledger).expanduser() if env_ledger else (Path.home() / ".aither" / "receipts" / "ledger.jsonl")
 
     latest: dict[str, Any] | None = None
@@ -577,6 +794,27 @@ def attest_latest_receipt(*, ledger_path: str | Path | None = None) -> dict[str,
                     latest = obj
         except OSError as exc:
             return {"ok": False, "ledger_path": str(lpath), "error": str(exc)}
+
+    if latest is None and ledger_path is None and not env_ledger:
+        exe = shutil.which("awmodel")
+        if exe:
+            try:
+                proc = subprocess.run(
+                    [exe, "receipts", "--limit", "1", "--json"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    parsed = json.loads(proc.stdout.strip())
+                    items = parsed.get("receipts") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
+                    if isinstance(items, list) and items and isinstance(items[0], dict):
+                        latest = items[0]
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
 
     if latest is None:
         return {
@@ -599,6 +837,7 @@ def verify_futures(
     enable_neurons: bool = True,
     enable_fuzz: bool = False,
     use_cache: bool = True,
+    timeout: float = 45.0,
 ) -> dict[str, Any]:
     """Empirically test imagined futures via ``awmodel verify`` or a stdlib MicroSec+sandbox fallback."""
     if not candidates:
@@ -632,7 +871,7 @@ def verify_futures(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=45,
+                timeout=timeout,
                 check=False,
             )
             if proc.stdout.strip():

@@ -8,15 +8,19 @@ OpenAI-compatible router (e.g., local AitherZeal-35B via OpenCopilot).
 
 from __future__ import annotations
 
+import argparse
 import ast
 import json
 import os
 import re
 import subprocess
+import sys
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
+
+from .client import _ssl_context_for_url
 
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -611,7 +615,7 @@ def _run_local_llm_triage(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=20, context=_ssl_context_for_url(req.full_url)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return data["choices"][0]["message"]["content"]
     except Exception:
@@ -693,3 +697,85 @@ def render_markdown(report: dict) -> str:
     if report.get("llm_triage"):
         lines.extend(["", "#### Local LLM Semantic Triage", report["llm_triage"]])
     return "\n".join(lines)
+
+
+def build_guard_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
+    p = parser or argparse.ArgumentParser(
+        prog="opencopilot guard",
+        description="Local-first autonomous PR, CI/CD, AST, secret, and supply-chain security scanner",
+    )
+    p.add_argument("path", nargs="?", default=".", help="Repository or directory to scan")
+    p.add_argument("--diff", default=None, dest="diff_range", help="Optional git diff range (e.g. origin/main...HEAD)")
+    p.add_argument("--format", default="text", choices=["text", "json", "markdown", "sarif"], dest="fmt")
+    p.add_argument("--sarif", default=None, dest="sarif_path", help="Also write SARIF 2.1.0 output to this file")
+    p.add_argument("--fail-on", default="high", choices=["critical", "high", "medium", "low", "none"])
+    p.add_argument("--llm-url", default=None, help="Optional OpenAI-compatible router URL for local semantic triage")
+    p.add_argument("--llm-model", default="aitherzeal-35b", help="Model name for optional local semantic triage")
+    return p
+
+
+def render_text(report: dict[str, Any]) -> str:
+    c = report["counts"]
+    lines = [
+        f"OpenCopilot Guard: scanned {report['scanned_files']} files — "
+        f"{report['finding_count']} findings "
+        f"(critical={c['critical']}, high={c['high']}, medium={c['medium']}, low={c['low']})"
+    ]
+    for f in report["findings"]:
+        lines.append(f"  [{f['severity'].upper()}] {f['rule_id']} {f['file']}:{f['line']} — {f['title']}")
+    return "\n".join(lines)
+
+
+def run_guard(
+    path: str | Path = ".",
+    *,
+    diff_range: str | None = None,
+    fmt: str = "text",
+    sarif_path: str | Path | None = None,
+    fail_on: str = "high",
+    llm_url: str | None = None,
+    llm_model: str = "aitherzeal-35b",
+    llm_api_key: str | None = None,
+) -> tuple[int, dict[str, Any], str]:
+    api_key = llm_api_key if llm_api_key is not None else (
+        os.environ.get("AITHER_ROUTER_KEY") or os.environ.get("OPENAI_API_KEY")
+    )
+    report = scan_repository(
+        path,
+        diff_range=diff_range,
+        llm_url=llm_url,
+        llm_model=llm_model,
+        llm_api_key=api_key,
+    )
+    if sarif_path:
+        with open(sarif_path, "w", encoding="utf-8") as fh:
+            json.dump(render_sarif(report), fh, indent=2)
+    if fmt == "json":
+        rendered = json.dumps(report, indent=2)
+    elif fmt == "sarif":
+        rendered = json.dumps(render_sarif(report), indent=2)
+    elif fmt == "markdown":
+        rendered = render_markdown(report)
+    else:
+        rendered = render_text(report)
+    exit_code = 1 if exceeds_threshold(report, fail_on) else 0
+    return exit_code, report, rendered
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_guard_parser().parse_args(argv)
+    exit_code, _report, rendered = run_guard(
+        args.path,
+        diff_range=args.diff_range,
+        fmt=args.fmt,
+        sarif_path=args.sarif_path,
+        fail_on=args.fail_on,
+        llm_url=args.llm_url,
+        llm_model=args.llm_model,
+    )
+    print(rendered)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

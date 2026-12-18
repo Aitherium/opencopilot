@@ -9,8 +9,10 @@ import sys
 
 from . import __version__
 from .bricks import (
+    COGNITIVE_BRICKS,
     attest_latest_receipt,
     install_command,
+    install_plan,
     list_receipts,
     microsec_triage,
     probe_bricks,
@@ -27,8 +29,8 @@ from .client import (
     resolve_router_url,
     set_router_policy,
 )
-from .guard import exceeds_threshold, render_markdown, render_sarif, scan_repository
-from .shield import guard_tool_call, redact_secrets, scan_prompt
+from .guard import build_guard_parser, run_guard
+from .shield import build_shield_parser, run_shield
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -63,29 +65,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_pack.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON manifest")
 
     p_guard = sub.add_parser("guard", help="Local-first autonomous PR, CI/CD, AST, secret, and supply-chain security scanner")
-    p_guard.add_argument("path", nargs="?", default=".", help="Repository or directory to scan")
-    p_guard.add_argument("--diff", default=None, dest="diff_range", help="Optional git diff range (e.g. origin/main...HEAD)")
-    p_guard.add_argument("--format", default="text", choices=["text", "json", "markdown", "sarif"], dest="fmt")
-    p_guard.add_argument("--sarif", default=None, dest="sarif_path", help="Also write SARIF 2.1.0 output to this file")
-    p_guard.add_argument("--fail-on", default="high", choices=["critical", "high", "medium", "low", "none"])
-    p_guard.add_argument("--llm-url", default=None, help="Optional OpenAI-compatible router URL for local semantic triage")
-    p_guard.add_argument("--llm-model", default="aitherzeal-35b", help="Model name for optional local semantic triage")
+    build_guard_parser(p_guard)
 
     p_shield = sub.add_parser("shield", help="Local real-time prompt-injection firewall, PII/secret redactor, and tool-call guard")
-    p_shield.add_argument("--text", default=None, help="Input text to scan/redact (defaults to stdin)")
-    p_shield.add_argument("--redact", action="store_true", help="Redact secrets and PII instead of only scanning")
-    p_shield.add_argument("--tool", default=None, help="Optional tool name to run pre-execution tool-call guard")
-    p_shield.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    build_shield_parser(p_shield)
 
     p_bricks = sub.add_parser(
         "bricks",
-        help="Inspect or invoke the 7 cognitive bricks (awpredict, awm, awgraph, awrepl, awrecurse, awgit, awrise/awroutine), MicroSec, awneuron, awmodel, awharness & awengine",
+        help=(
+            "Inspect or invoke the 15 cognitive & stack bricks (awpredict, awm, awgraph, awrepl, "
+            "awrecurse, awgit, awrise/awroutine, MicroSec, awneuron, awmodel, awharness, awengine, "
+            "awseal, awsettings, awrouter)"
+        ),
     )
     p_bricks.add_argument(
         "action",
         nargs="?",
         default="status",
-        choices=["status", "install-cmd", "triage", "run", "verify", "receipts", "attest"],
+        choices=["status", "install-cmd", "install-plan", "triage", "run", "verify", "receipts", "attest"],
     )
     p_bricks.add_argument("--brick", default="", help="Target brick name for 'run' (supports awroutine alias)")
     p_bricks.add_argument("--subaction", default="status", help="Subcommand to pass to the brick")
@@ -150,20 +147,7 @@ def main(argv: list[str] | None = None) -> int:
             "awsettings_domain": "opencopilot",
             "awskill": "opencopilot-dev-pack",
             "aitherzero_playbook": "Invoke-AitherPlaybook -Name opencopilot-dev",
-            "cognitive_bricks": [
-                "awpredict",
-                "awm",
-                "awgraph",
-                "awrepl",
-                "awrecurse",
-                "awgit",
-                "awrise",
-                "microsec",
-                "awneuron",
-                "awmodel",
-                "awharness",
-                "awengine",
-            ],
+            "cognitive_bricks": [row[0] for row in COGNITIVE_BRICKS],
             "quickstart": [
                 "pip install awdk openaw-copilot",
                 install_command(),
@@ -188,52 +172,36 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "guard":
-        report = scan_repository(
+        exit_code, _report, rendered = run_guard(
             args.path,
             diff_range=args.diff_range,
+            fmt=args.fmt,
+            sarif_path=args.sarif_path,
+            fail_on=args.fail_on,
             llm_url=args.llm_url,
             llm_model=args.llm_model,
-            llm_api_key=os.environ.get("AITHER_ROUTER_KEY") or os.environ.get("OPENAI_API_KEY"),
         )
-        if args.sarif_path:
-            with open(args.sarif_path, "w", encoding="utf-8") as fh:
-                json.dump(render_sarif(report), fh, indent=2)
-        if args.fmt == "json":
-            print(json.dumps(report, indent=2))
-        elif args.fmt == "sarif":
-            print(json.dumps(render_sarif(report), indent=2))
-        elif args.fmt == "markdown":
-            print(render_markdown(report))
-        else:
-            c = report["counts"]
-            print(
-                f"OpenCopilot Guard: scanned {report['scanned_files']} files — "
-                f"{report['finding_count']} findings "
-                f"(critical={c['critical']}, high={c['high']}, medium={c['medium']}, low={c['low']})"
-            )
-            for f in report["findings"]:
-                print(f"  [{f['severity'].upper()}] {f['rule_id']} {f['file']}:{f['line']} — {f['title']}")
-        return 1 if exceeds_threshold(report, args.fail_on) else 0
+        print(rendered)
+        return exit_code
 
     if args.command == "shield":
-        raw = args.text if args.text is not None else sys.stdin.read()
-        if args.tool:
-            verdict = guard_tool_call(args.tool, raw)
-            out = verdict.to_dict()
-            print(json.dumps(out, indent=2) if args.as_json else f"{verdict.verdict.upper()} (risk={verdict.risk_score})")
-            return 0 if verdict.safe else 1
-        if args.redact:
-            res = redact_secrets(raw)
-            print(json.dumps(res, indent=2) if args.as_json else res["redacted_text"])
-            return 0
-        verdict = scan_prompt(raw)
-        print(json.dumps(verdict.to_dict(), indent=2) if args.as_json else f"{verdict.verdict.upper()} (risk={verdict.risk_score})")
-        return 0 if verdict.safe else 1
+        exit_code, _payload, rendered = run_shield(
+            args.text,
+            redact=args.redact,
+            tool=args.tool,
+            as_json=args.as_json,
+        )
+        print(rendered)
+        return exit_code
 
     if args.command == "bricks":
         if args.action == "install-cmd":
             cmd = install_command()
             print(json.dumps({"install_cmd": cmd}, indent=2) if args.as_json else cmd)
+            return 0
+        if args.action == "install-plan":
+            plan = install_plan()
+            print(json.dumps(plan, indent=2) if args.as_json else plan["install_cmd"])
             return 0
         if args.action == "triage":
             res = microsec_triage(args.target)
@@ -281,10 +249,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.as_json:
                 if args.tree:
-                    res["pruning_tree"] = render_pruning_tree(res)
+                    res["pruning_tree"] = render_pruning_tree(res, ansi=False)
                 print(json.dumps(res, indent=2))
             elif args.tree:
-                print(render_pruning_tree(res))
+                use_ansi = sys.stdout.isatty() and not bool(os.environ.get("NO_COLOR"))
+                print(render_pruning_tree(res, ansi=use_ansi))
             else:
                 print(res.get("llm_brief") or json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1

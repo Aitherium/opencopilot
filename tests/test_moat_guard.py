@@ -27,7 +27,7 @@ FORBIDDEN_PATTERNS = [
     re.compile(r"\boccupysaas\b", re.IGNORECASE),
 ]
 
-SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "dist", "build"}
+SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "dist", "build", ".venv", "venv", ".mypy_cache", ".ruff_cache"}
 
 
 class TestMoatGuard(unittest.TestCase):
@@ -35,7 +35,7 @@ class TestMoatGuard(unittest.TestCase):
         violations: list[str] = []
         self_path = pathlib.Path(__file__).resolve()
         for path in REPO_ROOT.rglob("*"):
-            if path.is_dir() or any(part in SKIP_DIRS for part in path.parts):
+            if path.is_dir() or any(part in SKIP_DIRS or part.endswith(".egg-info") for part in path.parts):
                 continue
             if path.resolve() == self_path:
                 continue

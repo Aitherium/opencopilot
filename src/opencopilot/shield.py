@@ -8,9 +8,12 @@ Drop-in local safety layer for coding agents and LLM applications:
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
+import sys
 from dataclasses import asdict, dataclass
+from typing import Any
 
 BIDI_CHARS = set("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
 
@@ -136,3 +139,55 @@ def guard_tool_call(tool_name: str, arguments: dict | str) -> ShieldVerdict:
         verdict="allow" if safe else "block",
         matches=matches,
     )
+
+
+def build_shield_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
+    p = parser or argparse.ArgumentParser(
+        prog="opencopilot shield",
+        description="Local real-time prompt-injection firewall, PII/secret redactor, and tool-call guard",
+    )
+    p.add_argument("--text", default=None, help="Input text to scan/redact (defaults to stdin)")
+    p.add_argument("--redact", action="store_true", help="Redact secrets and PII instead of only scanning")
+    p.add_argument("--tool", default=None, help="Optional tool name to run pre-execution tool-call guard")
+    p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    return p
+
+
+def run_shield(
+    text: str | None = None,
+    *,
+    redact: bool = False,
+    tool: str | None = None,
+    as_json: bool = False,
+    threshold: float = 0.7,
+) -> tuple[int, dict[str, Any], str]:
+    raw = text if text is not None else sys.stdin.read()
+    if tool:
+        verdict = guard_tool_call(tool, raw)
+        out = verdict.to_dict()
+        rendered = json.dumps(out, indent=2) if as_json else f"{verdict.verdict.upper()} (risk={verdict.risk_score})"
+        return (0 if verdict.safe else 1), out, rendered
+    if redact:
+        res = redact_secrets(raw)
+        rendered = json.dumps(res, indent=2) if as_json else str(res["redacted_text"])
+        return 0, res, rendered
+    verdict = scan_prompt(raw, threshold=threshold)
+    out = verdict.to_dict()
+    rendered = json.dumps(out, indent=2) if as_json else f"{verdict.verdict.upper()} (risk={verdict.risk_score})"
+    return (0 if verdict.safe else 1), out, rendered
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_shield_parser().parse_args(argv)
+    exit_code, _payload, rendered = run_shield(
+        args.text,
+        redact=args.redact,
+        tool=args.tool,
+        as_json=args.as_json,
+    )
+    print(rendered)
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

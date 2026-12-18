@@ -49,7 +49,10 @@
           "awneuron",
           "awmodel",
           "awharness",
-          "awengine"
+          "awengine",
+          "awseal",
+          "awsettings",
+          "awrouter"
         ]
       }
     }

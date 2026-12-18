@@ -7,17 +7,31 @@ scheduler, routing-engine, or inference-kernel logic.
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import os
+import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+from . import __version__
 
 DEFAULT_LOCAL_ROUTER = "http://127.0.0.1:8150/v1"
 DEFAULT_CLOUD_ROUTER = "https://api.aitherium.com/v1"
 OPENAW_MCP_URL = "https://opencopilot.dev/mcp"
 OPENCOPILOT_MANIFEST_URL = "https://opencopilot.dev/api/copilot/manifest"
+
+_CA_BUNDLE_CANDIDATES: tuple[Path, ...] = (
+    Path.home() / ".aither" / "aithernet-ca-bundle.pem",
+    Path.home() / "aithernet-ca-bundle.pem",
+    Path("/app/AitherOS/Library/Data/tls/combined-ca-bundle.pem"),
+    Path("/certs/ca-chain.pem"),
+)
 
 PRESETS: dict[str, dict[str, Any]] = {
     "sovereign": {
@@ -54,15 +68,140 @@ class RouterTarget:
         return f"{self.base_url.rstrip('/')}/fusion"
 
 
+def _is_internal_tls_host(host: str | None) -> bool:
+    """True for loopback or RFC 6598 shared CGNAT mesh hosts using internal TLS."""
+    if not host:
+        return False
+    cleaned = host.strip().lower().strip("[]")
+    if not cleaned:
+        return False
+    if cleaned in ("127.0.0.1", "localhost", "::1"):
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return True
+    return addr.version == 4 and addr.packed[0] == 100 and 64 <= addr.packed[1] <= 127
+
+
+def _find_ca_bundle() -> str | None:
+    env_bundle = (os.environ.get("AITHER_CA_BUNDLE") or "").strip()
+    if env_bundle:
+        p = Path(env_bundle).expanduser()
+        if p.is_file():
+            return str(p)
+    for cand in _CA_BUNDLE_CANDIDATES:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
+def _ssl_context_for_url(url: str) -> ssl.SSLContext | None:
+    """Return an SSLContext suited to *url* (None for plain HTTP)."""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https":
+        return None
+    verify_internal = os.environ.get("AITHER_VERIFY_INTERNAL_TLS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if _is_internal_tls_host(parsed.hostname) and not verify_internal:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    ca_bundle = _find_ca_bundle()
+    if ca_bundle:
+        return ssl.create_default_context(cafile=ca_bundle)
+    return ssl.create_default_context()
+
+
+def probe_router_8150(
+    host: str = "127.0.0.1",
+    port: int = 8150,
+    timeout: float = 0.8,
+) -> dict[str, Any]:
+    """Probe local/mesh router on :8150 trying HTTPS first, then HTTP fallback.
+
+    Probing HTTPS first avoids the hang that occurs when plain HTTP is sent to a
+    TLS-wrapped router port, while HTTP standby routers fail TLS immediately and
+    fall back to ``http://`` cleanly.
+    """
+    clean_host = host.strip() or "127.0.0.1"
+    url_host = f"[{clean_host}]" if ":" in clean_host and not clean_host.startswith("[") else clean_host
+    last_error = ""
+    for scheme in ("https", "http"):
+        base = f"{scheme}://{url_host}:{port}"
+        health_url = f"{base}/health"
+        req = urllib.request.Request(
+            health_url,
+            headers={"Accept": "application/json", "User-Agent": f"openaw-copilot/{__version__}"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context_for_url(health_url)) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                body = json.loads(raw) if raw.strip() else {}
+                if not isinstance(body, dict):
+                    body = {"raw": body}
+                ok = (200 <= resp.status < 300) and bool(body.get("ok", True))
+                out: dict[str, Any] = {
+                    "ok": ok,
+                    "scheme": scheme,
+                    "base_url": f"{base}/v1",
+                    "url": health_url,
+                    "status": resp.status,
+                }
+                for k, v in body.items():
+                    if k not in out:
+                        out[k] = v
+                return out
+        except (
+            ssl.SSLError,
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+        ) as exc:
+            last_error = f"{scheme}: {exc}"
+            continue
+    return {
+        "ok": False,
+        "scheme": "",
+        "base_url": f"http://{url_host}:{port}/v1",
+        "url": f"http://{url_host}:{port}/health",
+        "status": 0,
+        "error": last_error or "router unreachable",
+    }
+
+
+def resolve_local_router_url(*, timeout: float = 0.8) -> str:
+    """Discover the active scheme (``https://`` or ``http://``) for local :8150."""
+    res = probe_router_8150(timeout=timeout)
+    if res.get("ok") and res.get("base_url"):
+        return str(res["base_url"]).rstrip("/")
+    return DEFAULT_LOCAL_ROUTER
+
+
 def resolve_router_url(router: str = "local") -> str:
-    env_url = os.environ.get("AITHER_ROUTER_URL") or os.environ.get("OPENCOPILOT_ROUTER_URL")
+    env_url = (os.environ.get("AITHER_ROUTER_URL") or os.environ.get("OPENCOPILOT_ROUTER_URL") or "").strip()
     if router == "env" and env_url:
         return env_url.rstrip("/")
     if router == "aitherium":
         return DEFAULT_CLOUD_ROUTER
     if router.startswith("http://") or router.startswith("https://"):
         return router.rstrip("/")
-    return (env_url or DEFAULT_LOCAL_ROUTER).rstrip("/")
+    if env_url:
+        return env_url.rstrip("/")
+    return resolve_local_router_url().rstrip("/")
 
 
 def render_client_config(
@@ -160,7 +299,7 @@ def render_client_config(
         snippet = "\n".join(
             [
                 "# Install awdk & sign in via openAW / Aitherium device flow",
-                "pip install aither-adk && adk login",
+                "pip install awdk && adk login",
                 byok_line,
                 f'export AITHER_ROUTER_URL="{base_url}"',
                 f'export AITHER_FUSION_PRESET="{preset}"',
@@ -174,7 +313,7 @@ def render_client_config(
             [
                 f'export AITHER_ROUTER_URL="{base_url}"',
                 f'export AITHER_FUSION_PRESET="{preset}"',
-                'export AITHER_COGNITIVE_BRICKS="awpredict,awm,awgraph,awrepl,awrecurse,awgit,awrise,microsec,awneuron"',
+                'export AITHER_COGNITIVE_BRICKS="awpredict,awm,awgraph,awrepl,awrecurse,awgit,awrise,microsec,awneuron,awmodel,awharness,awengine,awseal,awsettings,awrouter"',
                 "awsh --toolsets aitheros,aw_stack",
             ]
         )
@@ -190,7 +329,7 @@ def _http_json(
     api_key: str | None = None,
     timeout: float = 8.0,
 ) -> tuple[int, dict[str, Any]]:
-    headers = {"Accept": "application/json", "User-Agent": "openaw-copilot/0.3.0"}
+    headers = {"Accept": "application/json", "User-Agent": f"openaw-copilot/{__version__}"}
     data: bytes | None = None
     if payload is not None:
         headers["Content-Type"] = "application/json"
@@ -200,7 +339,7 @@ def _http_json(
 
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context_for_url(url)) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return resp.status, json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as exc:
@@ -235,5 +374,22 @@ def probe_endpoint(url: str, timeout: float = 5.0) -> dict[str, Any]:
     try:
         status, body = _http_json(url, method="GET", timeout=timeout)
         return {"url": url, "ok": 200 <= status < 300, "status": status, "keys": list(body.keys())[:6]}
+    except (
+        ssl.SSLError,
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        http.client.HTTPException,
+    ) as exc:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.port == 8150 and _is_internal_tls_host(parsed.hostname) and parsed.scheme in ("http", "https"):
+            alt_scheme = "http" if parsed.scheme == "https" else "https"
+            alt_url = urllib.parse.urlunparse(parsed._replace(scheme=alt_scheme))
+            try:
+                status, body = _http_json(alt_url, method="GET", timeout=timeout)
+                return {"url": alt_url, "ok": 200 <= status < 300, "status": status, "keys": list(body.keys())[:6]}
+            except Exception:
+                pass
+        return {"url": url, "ok": False, "status": 0, "error": str(exc)}
     except Exception as exc:
         return {"url": url, "ok": False, "status": 0, "error": str(exc)}
