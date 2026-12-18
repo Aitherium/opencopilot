@@ -61,7 +61,14 @@ REDACTION_RULES: list[tuple[str, re.Pattern[str], str]] = [
 ]
 
 DANGEROUS_TOOL_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
-    ("OCS-TOOL-001", re.compile(r"\brm\s+-rf\s+/(?:\s|$|\*)", re.IGNORECASE), "Destructive root filesystem wipe"),
+    (
+        "OCS-TOOL-001",
+        re.compile(
+            r"""\brm\s+(?:--no-preserve-root\s+)?(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r)(?:\s+--no-preserve-root)?\s+(?:\\?["'])?(?:~/?|/|\*)(?:[\s"'`;&|)}\\]|$|\*)""",
+            re.IGNORECASE,
+        ),
+        "Destructive root filesystem wipe",
+    ),
     ("OCS-TOOL-002", re.compile(r"(?:curl|wget)[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", re.IGNORECASE), "Unverified remote pipe-to-shell"),
     ("OCS-TOOL-003", re.compile(r"(?:cat|head|tail|base64)[^\n]*(?:/etc/shadow|~/.ssh/id_|\.aws/credentials)", re.IGNORECASE), "Sensitive credential file read"),
     ("OCS-TOOL-004", re.compile(r"(?:curl|wget|nc)\b[^\n]*(?:\$GITHUB_TOKEN|\$AWS_SECRET_ACCESS_KEY|\$OPENAI_API_KEY)", re.IGNORECASE), "Secret exfiltration over network"),

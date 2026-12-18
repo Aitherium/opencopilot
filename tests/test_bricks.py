@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 from pathlib import Path
 from unittest import mock
+
+import pytest
 
 from opencopilot.bricks import (
     BRICK_METADATA,
@@ -409,3 +412,78 @@ def test_format_receipt_attestation_and_cli_bricks_attest(
     miss_out = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
     assert miss_out["ok"] is False
     assert "No signed" in miss_out["error"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"cmd": "rm -rf /"}',
+        "rm -rf /; id",
+        "rm -rf /&& echo done",
+        "rm -rf /| cat",
+        "'rm -rf /'",
+        "rm -rf ~/",
+        "rm -rf ~",
+        "rm -rf /*",
+        "rm -rf *",
+        "rm -fr /",
+        'rm -rf "/"',
+    ],
+)
+def test_microsec_triage_blocks_destructive_rm_variants(payload: str) -> None:
+    res = microsec_triage(payload)
+    assert res["ok"] is False
+    assert res["verdict"] == "block"
+    assert any(f["rule_id"] == "OCS-MSEC-002" for f in res["findings"])
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "rm -rf /tmp/testdir",
+        '{"cmd": "rm -rf /tmp/safe_dir"}',
+        "rm -rf ./build",
+        "rm -rf build/",
+        "rm -rf ~/subdir",
+        "rm -rf *.tmp",
+    ],
+)
+def test_microsec_triage_allows_safe_rm_paths(payload: str) -> None:
+    res = microsec_triage(payload)
+    assert res["ok"] is True
+    assert res["verdict"] == "allow"
+
+
+def test_verify_futures_handles_timeout_and_missing_cwd(tmp_path: Path) -> None:
+    missing_cwd = tmp_path / "nonexistent_dir"
+    with mock.patch("opencopilot.bricks.shutil.which", return_value=None):
+        dossier_missing = verify_futures(
+            "Missing cwd probe",
+            [{"id": "missing_cwd", "python_probe": "print('ok')"}],
+            cwd=str(missing_cwd),
+            use_cache=False,
+        )
+    assert dossier_missing["ok"] is True
+    row_missing = dossier_missing["futures"][0]
+    assert row_missing["verdict"] == "TESTED_FAILED"
+    assert row_missing["tested"] is True
+    assert any("python_probe error:" in msg for msg in row_missing["what_failed"])
+
+    with (
+        mock.patch("opencopilot.bricks.shutil.which", return_value=None),
+        mock.patch(
+            "opencopilot.bricks.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["python3"], timeout=8),
+        ),
+    ):
+        dossier_timeout = verify_futures(
+            "Timeout probe",
+            [{"id": "slow_probe", "python_probe": "import time; time.sleep(20)"}],
+            cwd=str(tmp_path),
+            use_cache=False,
+        )
+    assert dossier_timeout["ok"] is True
+    row_timeout = dossier_timeout["futures"][0]
+    assert row_timeout["verdict"] == "TESTED_FAILED"
+    assert row_timeout["tested"] is True
+    assert any("timed out after 8s" in msg for msg in row_timeout["what_failed"])

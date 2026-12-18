@@ -530,13 +530,25 @@ def scan_repository(
     findings: list[Finding] = []
     scanned_files = 0
 
+    if not repo_root.exists():
+        raise FileNotFoundError(f"Scan path does not exist: {repo_root}")
+
     if diff_range:
-        diff_map = _git_diff_added_lines(repo_root, diff_range)
+        diff_root = repo_root.parent if repo_root.is_file() else repo_root
+        diff_map = _git_diff_added_lines(diff_root, diff_range)
         targets: Iterable[tuple[Path, str, set[int] | None]] = [
-            (repo_root / rel, rel, lines)
+            (diff_root / rel, rel, lines)
             for rel, lines in diff_map.items()
-            if lines and (repo_root / rel).is_file()
+            if lines and (diff_root / rel).is_file()
         ]
+    elif repo_root.is_file():
+        norm_posix = repo_root.as_posix()
+        rel_single = (
+            f".github/workflows/{repo_root.name}"
+            if "/.github/workflows/" in norm_posix
+            else repo_root.name
+        )
+        targets = [(repo_root, rel_single, None)]
     else:
         file_list: list[tuple[Path, str, set[int] | None]] = []
         for dirpath, dirnames, filenames in os.walk(repo_root):

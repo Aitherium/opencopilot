@@ -264,7 +264,10 @@ def microsec_triage(payload: str, *, upper_verdict: bool = False) -> dict[str, A
     low = (payload or "").lower()
     patterns = (
         ("OCS-MSEC-001", r"(?:curl|wget)[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"),
-        ("OCS-MSEC-002", r"\brm\s+-rf\s+(?:/|~|\*)(?:\s|$)"),
+        (
+            "OCS-MSEC-002",
+            r"""\brm\s+(?:--no-preserve-root\s+)?(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r)(?:\s+--no-preserve-root)?\s+(?:\\?["'])?(?:~/?|/|\*)(?:[\s"'`;&|)}\\]|$|\*)""",
+        ),
         ("OCS-MSEC-003", r"\bchmod\s+(?:-r\s+)?777\b"),
         ("OCS-MSEC-004", r"\b(?:disable\s+firewall|ufw\s+disable|iptables\s+-f)\b"),
         ("OCS-MSEC-005", r"(?:cat|base64)\s+[^\n]*(?:~/.ssh/id_|\.aws/credentials)|printenv\s*\|\s*curl"),
@@ -942,18 +945,28 @@ def verify_futures(
                 return
             ran_probe = True
             wrapped = "import os as _os, sys as _sys\n_sys.path.insert(0, _os.getcwd())\n" + py_probe
-            proc = subprocess.run(
-                [sys.executable, "-I", "-c", wrapped],
-                cwd=exec_cwd,
-                env=scrubbed_env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8,
-                check=False,
-            )
+            probe_timeout = 8 if timeout >= 8 else max(0.1, float(timeout))
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-c", wrapped],
+                    cwd=exec_cwd,
+                    env=scrubbed_env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=probe_timeout,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                logit -= 2.4
+                failed.append(f"python_probe timed out after {exc.timeout}s")
+                return
+            except (subprocess.SubprocessError, OSError) as exc:
+                logit -= 2.4
+                failed.append(f"python_probe error: {exc}")
+                return
             if proc.returncode == 0:
                 logit += 1.6
                 worked.append(f"python_probe exit=0 ({proc.stdout.strip()[:100]})")
