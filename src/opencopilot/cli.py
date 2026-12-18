@@ -8,7 +8,15 @@ import os
 import sys
 
 from . import __version__
-from .bricks import install_command, microsec_triage, probe_bricks, run_brick, verify_futures
+from .bricks import (
+    install_command,
+    list_receipts,
+    microsec_triage,
+    probe_bricks,
+    render_pruning_tree,
+    run_brick,
+    verify_futures,
+)
 from .client import (
     OPENCOPILOT_MANIFEST_URL,
     PRESETS,
@@ -72,7 +80,12 @@ def build_parser() -> argparse.ArgumentParser:
         "bricks",
         help="Inspect or invoke the 7 cognitive bricks (awpredict, awm, awgraph, awrepl, awrecurse, awgit, awrise/awroutine), MicroSec, awneuron, awmodel, awharness & awengine",
     )
-    p_bricks.add_argument("action", nargs="?", default="status", choices=["status", "install-cmd", "triage", "run", "verify"])
+    p_bricks.add_argument(
+        "action",
+        nargs="?",
+        default="status",
+        choices=["status", "install-cmd", "triage", "run", "verify", "receipts"],
+    )
     p_bricks.add_argument("--brick", default="", help="Target brick name for 'run' (supports awroutine alias)")
     p_bricks.add_argument("--subaction", default="status", help="Subcommand to pass to the brick")
     p_bricks.add_argument("--target", default="", help="Query, path, or payload for run/triage")
@@ -81,6 +94,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_bricks.add_argument("--cwd", default=".", help="Working directory for empirical probes")
     p_bricks.add_argument("--no-shell", action="store_true", help="Disable shell probes during 'verify'")
     p_bricks.add_argument("--no-neurons", action="store_true", help="Skip neuron swarm during 'verify'")
+    p_bricks.add_argument("--fuzz", action="store_true", help="Enable adversarial fuzzing during 'verify'")
+    p_bricks.add_argument("--no-cache", action="store_true", help="Bypass signed receipt cache during 'verify'")
+    p_bricks.add_argument("--tree", action="store_true", help="Render the Branch Pruning Tree for 'verify'")
+    p_bricks.add_argument("--limit", type=int, default=20, help="Maximum receipts to return for 'receipts'")
     p_bricks.add_argument("--no-planes", action="store_true", help="Skip live local world-model plane HTTP probe")
     p_bricks.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
@@ -221,6 +238,19 @@ def main(argv: list[str] | None = None) -> int:
             res = microsec_triage(args.target)
             print(json.dumps(res, indent=2) if args.as_json else f"{res['verdict'].upper()} (findings={len(res['findings'])})")
             return 0 if res["ok"] else 1
+        if args.action == "receipts":
+            res = list_receipts(limit=args.limit)
+            if args.as_json:
+                print(json.dumps(res, indent=2))
+            else:
+                receipts = res.get("receipts") or []
+                print(f"Empirical verification receipts ({len(receipts)}):")
+                for item in receipts:
+                    rid = item.get("future_id") or item.get("id") or item.get("key", "")[:12]
+                    verdict = item.get("verdict") or (item.get("result") or {}).get("verdict") or "UNKNOWN"
+                    goal = item.get("goal") or (item.get("result") or {}).get("title") or ""
+                    print(f"  - {rid} [{verdict}] {goal}")
+            return 0 if res.get("ok") else 1
         if args.action == "verify":
             if not args.candidates_json:
                 print(json.dumps({"ok": False, "error": "Provide --candidates-json for opencopilot bricks verify"}))
@@ -236,8 +266,17 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=args.cwd,
                 allow_shell_probes=not args.no_shell,
                 enable_neurons=not args.no_neurons,
+                enable_fuzz=args.fuzz,
+                use_cache=not args.no_cache,
             )
-            print(json.dumps(res, indent=2) if args.as_json else res.get("llm_brief") or json.dumps(res, indent=2))
+            if args.as_json:
+                if args.tree:
+                    res["pruning_tree"] = render_pruning_tree(res)
+                print(json.dumps(res, indent=2))
+            elif args.tree:
+                print(render_pruning_tree(res))
+            else:
+                print(res.get("llm_brief") or json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
         if args.action == "run":
             if not args.brick:
