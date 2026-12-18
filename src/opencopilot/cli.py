@@ -8,6 +8,7 @@ import os
 import sys
 
 from . import __version__
+from .bricks import install_command, microsec_triage, probe_bricks, run_brick
 from .client import (
     OPENCOPILOT_MANIFEST_URL,
     PRESETS,
@@ -33,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument(
         "--client",
         default="awdk",
-        choices=["awdk", "claude_code", "codex", "cursor", "openaw_mcp", "discord"],
+        choices=["awdk", "awsh", "claude_code", "codex", "cursor", "openaw_mcp", "discord"],
     )
     p_init.add_argument("--preset", default="balanced", choices=list(PRESETS.keys()))
     p_init.add_argument("--router", default="local", help="'local', 'aitherium', or a custom https://.../v1 URL")
@@ -66,6 +67,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_shield.add_argument("--redact", action="store_true", help="Redact secrets and PII instead of only scanning")
     p_shield.add_argument("--tool", default=None, help="Optional tool name to run pre-execution tool-call guard")
     p_shield.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_bricks = sub.add_parser(
+        "bricks",
+        help="Inspect or invoke the 7 cognitive bricks (awpredict, awm, awgraph, awrepl, awrecurse, awgit, awrise/awroutine), MicroSec, awneuron, awmodel, awharness & awengine",
+    )
+    p_bricks.add_argument("action", nargs="?", default="status", choices=["status", "install-cmd", "triage", "run"])
+    p_bricks.add_argument("--brick", default="", help="Target brick name for 'run' (supports awroutine alias)")
+    p_bricks.add_argument("--subaction", default="status", help="Subcommand to pass to the brick")
+    p_bricks.add_argument("--target", default="", help="Query, path, or payload for run/triage")
+    p_bricks.add_argument("--no-planes", action="store_true", help="Skip live local world-model plane HTTP probe")
+    p_bricks.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
     return parser
 
@@ -101,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
             "router_models": probe_endpoint(f"{router_url}/models"),
             "opencopilot_manifest": probe_endpoint(OPENCOPILOT_MANIFEST_URL),
             "byok_openrouter_env_set": bool(os.environ.get("OPENROUTER_API_KEY")),
+            "cognitive_bricks": probe_bricks(probe_planes=True),
         }
         print(json.dumps(checks, indent=2))
         return 0 if checks["opencopilot_manifest"]["ok"] else 1
@@ -114,8 +127,23 @@ def main(argv: list[str] | None = None) -> int:
             "awsettings_domain": "opencopilot",
             "awskill": "opencopilot-dev-pack",
             "aitherzero_playbook": "Invoke-AitherPlaybook -Name opencopilot-dev",
+            "cognitive_bricks": [
+                "awpredict",
+                "awm",
+                "awgraph",
+                "awrepl",
+                "awrecurse",
+                "awgit",
+                "awrise",
+                "microsec",
+                "awneuron",
+                "awmodel",
+                "awharness",
+                "awengine",
+            ],
             "quickstart": [
                 "pip install awdk openaw-copilot",
+                install_command(),
                 "adk login && adk pack enable opencopilot.dev",
                 f"opencopilot preset {args.preset}",
                 "adk harness up && awsh",
@@ -178,6 +206,33 @@ def main(argv: list[str] | None = None) -> int:
         verdict = scan_prompt(raw)
         print(json.dumps(verdict.to_dict(), indent=2) if args.as_json else f"{verdict.verdict.upper()} (risk={verdict.risk_score})")
         return 0 if verdict.safe else 1
+
+    if args.command == "bricks":
+        if args.action == "install-cmd":
+            cmd = install_command()
+            print(json.dumps({"install_cmd": cmd}, indent=2) if args.as_json else cmd)
+            return 0
+        if args.action == "triage":
+            res = microsec_triage(args.target)
+            print(json.dumps(res, indent=2) if args.as_json else f"{res['verdict'].upper()} (findings={len(res['findings'])})")
+            return 0 if res["ok"] else 1
+        if args.action == "run":
+            if not args.brick:
+                print(json.dumps({"ok": False, "error": "Provide --brick <name> for opencopilot bricks run"}))
+                return 2
+            res = run_brick(args.brick, args.subaction, args.target)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        report = probe_bricks(probe_planes=not args.no_planes)
+        if args.as_json:
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"OpenCopilot cognitive stack: {report['ready_count']}/{report['total_count']} ready")
+            for bid, info in report["bricks"].items():
+                mark = "OK  " if info["ready"] else "MISS"
+                ver = f" v{info['version']}" if info.get("version") else ""
+                print(f"  [{mark}] {bid:10s}{ver}  — {info['role']}")
+        return 0
 
     return 2
 
