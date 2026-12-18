@@ -180,3 +180,132 @@ def run_brick(brick: str, action: str = "status", target: str = "") -> dict[str,
         }
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "brick": canon, "error": str(exc)}
+
+
+def verify_futures(
+    goal: str,
+    candidates: list[dict[str, Any]],
+    *,
+    cwd: str = ".",
+    allow_shell_probes: bool = True,
+    enable_neurons: bool = True,
+) -> dict[str, Any]:
+    """Empirically test imagined futures via ``awmodel verify`` or a stdlib MicroSec+probe fallback."""
+    if not candidates:
+        return {"ok": False, "error": "candidates must be a non-empty list"}
+
+    exe = shutil.which("awmodel")
+    if exe:
+        argv = [
+            exe,
+            "verify",
+            "--goal",
+            goal,
+            "--candidates-json",
+            json.dumps(candidates),
+            "--cwd",
+            cwd,
+            "--json",
+        ]
+        if not allow_shell_probes:
+            argv.append("--no-shell")
+        if not enable_neurons:
+            argv.append("--no-neurons")
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=45,
+                check=False,
+            )
+            if proc.stdout.strip():
+                parsed = json.loads(proc.stdout.strip())
+                if isinstance(parsed, dict) and parsed.get("futures"):
+                    return parsed
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+
+    # Zero-dependency stdlib fallback: MicroSec gate + isolated Python probe + posterior ranking.
+    import math
+    import sys
+
+    prior = round(1.0 / max(1, len(candidates)), 4)
+    tested: list[dict[str, Any]] = []
+    for idx, raw in enumerate(candidates):
+        cid = str(raw.get("id") or f"future_{idx + 1}")
+        title = str(raw.get("title") or cid)
+        hyp = str(raw.get("hypothesis") or "")
+        py_probe = str(raw.get("python_probe") or "")
+        sh_probe = str(raw.get("shell_probe") or "")
+        ms = microsec_triage("\n".join([title, hyp, py_probe, sh_probe]))
+        if ms["verdict"] == "block":
+            tested.append(
+                {
+                    "id": cid,
+                    "title": title,
+                    "verdict": "REJECTED_MICROSEC",
+                    "tested": True,
+                    "prior_prob": prior,
+                    "posterior_prob": 0.0,
+                    "microsec_verdict": "BLOCK",
+                    "what_worked": [],
+                    "what_failed": [f"MicroSec blocked ({f['rule_id']})" for f in ms["findings"]],
+                }
+            )
+            continue
+
+        worked = ["MicroSec=ALLOW"]
+        failed: list[str] = []
+        logit = math.log(max(1e-4, min(1.0 - 1e-4, prior)) / (1.0 - max(1e-4, min(1.0 - 1e-4, prior))))
+        ran_probe = False
+        if py_probe.strip():
+            ran_probe = True
+            wrapped = "import os as _os, sys as _sys\n_sys.path.insert(0, _os.getcwd())\n" + py_probe
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", wrapped],
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+                check=False,
+            )
+            if proc.returncode == 0:
+                logit += 1.6
+                worked.append(f"python_probe exit=0 ({proc.stdout.strip()[:100]})")
+            else:
+                logit -= 2.4
+                failed.append(f"python_probe exit={proc.returncode} ({proc.stderr.strip()[:100]})")
+        posterior = round(1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, logit)))), 4)
+        verdict = "HYPOTHESIZED_ONLY" if not ran_probe else ("VERIFIED_PASS" if not failed else "TESTED_FAILED")
+        tested.append(
+            {
+                "id": cid,
+                "title": title,
+                "verdict": verdict,
+                "tested": ran_probe,
+                "prior_prob": prior,
+                "posterior_prob": posterior,
+                "microsec_verdict": "ALLOW",
+                "what_worked": worked,
+                "what_failed": failed,
+            }
+        )
+
+    tested.sort(key=lambda r: (r["microsec_verdict"] != "BLOCK", r["verdict"] == "VERIFIED_PASS", r["posterior_prob"]), reverse=True)
+    rec = next((r["id"] for r in tested if r["microsec_verdict"] != "BLOCK"), "")
+    return {
+        "ok": True,
+        "goal": goal,
+        "wm_plane": "stdlib_fallback",
+        "imagined_count": len(tested),
+        "tested_count": sum(1 for r in tested if r["tested"]),
+        "blocked_count": sum(1 for r in tested if r["verdict"] == "REJECTED_MICROSEC"),
+        "recommended_id": rec,
+        "futures": tested,
+    }
