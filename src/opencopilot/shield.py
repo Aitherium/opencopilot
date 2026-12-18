@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import sys
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -60,15 +61,176 @@ REDACTION_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED:EMAIL]"),
 ]
 
+_DESTRUCTIVE_RM_TARGET_RE = re.compile(r"/+(?:\.{1,2}/?)?|/+\*+|~(?:/+\**)?|\*")
+_SHELL_SEP_CHARS = frozenset(";&|()\n`")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_COMMAND_WRAPPERS = frozenset(
+    {"sudo", "doas", "env", "command", "builtin", "exec", "nohup", "nice", "ionice", "timeout", "time"}
+)
+
+
+def _strip_matching_quotes(tok: str) -> str:
+    while len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+        tok = tok[1:-1]
+    return tok
+
+
+def _is_rm_binary(tok: str) -> bool:
+    clean = _strip_matching_quotes(tok).lower()
+    return clean == "rm" or clean.endswith("/bin/rm") or clean.endswith("/sbin/rm")
+
+
+def _tokenize_shell_segments(text: str) -> list[list[str]]:
+    cleaned = re.sub(r"\\\r?\n", " ", text)
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    try:
+        lex = shlex.shlex(cleaned, posix=True, punctuation_chars=";&|()\n`")
+        lex.whitespace = " \t\r"
+        lex.whitespace_split = True
+        lex.commenters = ""
+        in_comment = False
+        for tok in lex:
+            if tok == "\n" or (set(tok) <= _SHELL_SEP_CHARS):
+                if "\n" in tok:
+                    in_comment = False
+                if cur:
+                    segments.append(cur)
+                    cur = []
+                continue
+            if in_comment:
+                continue
+            if tok.startswith("#"):
+                in_comment = True
+                continue
+            if tok in ("{", "}"):
+                if cur:
+                    segments.append(cur)
+                    cur = []
+                continue
+            cur.append(tok)
+        if cur:
+            segments.append(cur)
+        return segments
+    except ValueError:
+        for chunk in re.split(r"(?:&&|\|\||[;&|()\n`])", cleaned):
+            toks = chunk.split()
+            if toks:
+                segments.append(toks)
+        return segments
+
+
+def _match_rm_segment(tokens: list[str], *, cmd_pos_only: bool = False) -> str | None:
+    if not tokens:
+        return None
+    if cmd_pos_only:
+        idx = 0
+        while idx < len(tokens):
+            clean = _strip_matching_quotes(tokens[idx])
+            if _ENV_ASSIGN_RE.match(clean):
+                idx += 1
+                continue
+            base = clean.rsplit("/", 1)[-1].lower()
+            if base in _COMMAND_WRAPPERS:
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag in ("-u", "-g", "-C") and idx < len(tokens):
+                        idx += 1
+                continue
+            break
+        candidate_indices = [idx] if idx < len(tokens) and _is_rm_binary(tokens[idx]) else []
+    else:
+        candidate_indices = [i for i, tok in enumerate(tokens) if _is_rm_binary(tok)]
+
+    for i in candidate_indices:
+        has_recursive = False
+        has_force = False
+        end_of_options = False
+        targets: list[str] = []
+        for raw_arg in tokens[i + 1 :]:
+            arg = _strip_matching_quotes(raw_arg)
+            if end_of_options:
+                targets.append(arg)
+            elif arg == "--":
+                end_of_options = True
+            elif arg.lower() == "--recursive":
+                has_recursive = True
+            elif arg.lower() == "--force":
+                has_force = True
+            elif arg.startswith("--"):
+                continue
+            elif arg.startswith("-") and len(arg) > 1:
+                flags = arg[1:]
+                if "r" in flags or "R" in flags:
+                    has_recursive = True
+                if "f" in flags:
+                    has_force = True
+            else:
+                targets.append(arg)
+        if has_recursive and has_force:
+            for target in targets:
+                if _DESTRUCTIVE_RM_TARGET_RE.fullmatch(target):
+                    return " ".join(tokens[i:])[:100]
+    return None
+
+
+def _inspect_shell_text_rm(text: str, *, depth: int = 0, cmd_pos_only: bool = False) -> str | None:
+    if not text or depth > 2:
+        return None
+    for seg in _tokenize_shell_segments(text):
+        hit = _match_rm_segment(seg, cmd_pos_only=cmd_pos_only)
+        if hit:
+            return hit
+        if depth < 2:
+            for tok in seg:
+                if any(ch in tok for ch in (" ", "\t", "\n", ";", "&", "|")):
+                    nested = _inspect_shell_text_rm(tok, depth=depth + 1, cmd_pos_only=True)
+                    if nested:
+                        return nested
+    return None
+
+
+def _inspect_value_rm(val: Any) -> str | None:
+    if isinstance(val, str):
+        stripped = val.lstrip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(val)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                hit = _inspect_value_rm(parsed)
+                if hit:
+                    return hit
+        return _inspect_shell_text_rm(val)
+    if isinstance(val, dict):
+        for v in val.values():
+            hit = _inspect_value_rm(v)
+            if hit:
+                return hit
+        return None
+    if isinstance(val, (list, tuple)):
+        if val and all(isinstance(x, (str, int, float, bool)) for x in val):
+            tokens = [str(x) for x in val]
+            hit = _match_rm_segment(tokens)
+            if hit:
+                return hit
+        for item in val:
+            hit = _inspect_value_rm(item)
+            if hit:
+                return hit
+        return None
+    return None
+
+
+def find_destructive_rm(payload: Any) -> str | None:
+    """Detect destructive recursive+force rm targeting root, home, or wildcard."""
+    return _inspect_value_rm(payload)
+
+
 DANGEROUS_TOOL_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
-    (
-        "OCS-TOOL-001",
-        re.compile(
-            r"""\brm\s+(?:--no-preserve-root\s+)?(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r)(?:\s+--no-preserve-root)?\s+(?:\\?["'])?(?:~/?|/|\*)(?:[\s"'`;&|)}\\]|$|\*)""",
-            re.IGNORECASE,
-        ),
-        "Destructive root filesystem wipe",
-    ),
     ("OCS-TOOL-002", re.compile(r"(?:curl|wget)[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", re.IGNORECASE), "Unverified remote pipe-to-shell"),
     ("OCS-TOOL-003", re.compile(r"(?:cat|head|tail|base64)[^\n]*(?:/etc/shadow|~/.ssh/id_|\.aws/credentials)", re.IGNORECASE), "Sensitive credential file read"),
     ("OCS-TOOL-004", re.compile(r"(?:curl|wget|nc)\b[^\n]*(?:\$GITHUB_TOKEN|\$AWS_SECRET_ACCESS_KEY|\$OPENAI_API_KEY)", re.IGNORECASE), "Secret exfiltration over network"),
@@ -132,6 +294,18 @@ def guard_tool_call(tool_name: str, arguments: dict | str) -> ShieldVerdict:
     serialized = arguments if isinstance(arguments, str) else json.dumps(arguments, sort_keys=True)
     matches: list[dict] = []
     max_risk = 0.0
+
+    rm_hit = find_destructive_rm(arguments)
+    if rm_hit:
+        max_risk = max(max_risk, 0.95)
+        matches.append(
+            {
+                "rule_id": "OCS-TOOL-001",
+                "tool": tool_name,
+                "reason": "Destructive root filesystem wipe",
+                "snippet": rm_hit[:100],
+            }
+        )
 
     for rule_id, pat, reason in DANGEROUS_TOOL_PATTERNS:
         m = pat.search(serialized)

@@ -18,7 +18,7 @@ import sys
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .client import _ssl_context_for_url
 
@@ -517,6 +517,20 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
     return added
 
 
+def _resolve_git_toplevel(directory: Path) -> Path:
+    proc = subprocess.run(
+        ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        top = proc.stdout.strip()
+        if top:
+            return Path(top).resolve()
+    return directory
+
+
 def scan_repository(
     root: str | Path,
     *,
@@ -534,13 +548,31 @@ def scan_repository(
         raise FileNotFoundError(f"Scan path does not exist: {repo_root}")
 
     if diff_range:
-        diff_root = repo_root.parent if repo_root.is_file() else repo_root
-        diff_map = _git_diff_added_lines(diff_root, diff_range)
-        targets: Iterable[tuple[Path, str, set[int] | None]] = [
-            (diff_root / rel, rel, lines)
-            for rel, lines in diff_map.items()
-            if lines and (diff_root / rel).is_file()
-        ]
+        if repo_root.is_file():
+            diff_root = _resolve_git_toplevel(repo_root.parent)
+            diff_map = _git_diff_added_lines(diff_root, diff_range)
+            single_targets: list[tuple[Path, str, set[int] | None]] = []
+            for rel, lines in diff_map.items():
+                if not lines:
+                    continue
+                cand = (diff_root / rel).resolve()
+                if cand == repo_root and cand.is_file():
+                    rel_out = (
+                        f".github/workflows/{repo_root.name}"
+                        if "/.github/workflows/" in repo_root.as_posix()
+                        and ".github/workflows/" not in rel.replace("\\", "/")
+                        else rel
+                    )
+                    single_targets.append((cand, rel_out, lines))
+            targets = single_targets
+        else:
+            diff_root = repo_root
+            diff_map = _git_diff_added_lines(diff_root, diff_range)
+            targets = [
+                (diff_root / rel, rel, lines)
+                for rel, lines in diff_map.items()
+                if lines and (diff_root / rel).is_file()
+            ]
     elif repo_root.is_file():
         norm_posix = repo_root.as_posix()
         rel_single = (

@@ -137,10 +137,25 @@ def test_programmatic_guard_and_shield_entrypoints(tmp_path: Path, capsys: objec
         {"cmd": "rm -rf *"},
         {"cmd": "rm -fr /"},
         {"cmd": 'rm -rf "/"'},
+        {"cmd": "rm -rf -- /"},
+        {"cmd": "rm -rf //"},
+        {"cmd": "rm -rf /."},
+        {"cmd": "rm -rf /.."},
+        {"cmd": "rm --recursive --force /"},
+        {"cmd": "rm -r --no-preserve-root -f /"},
+        {"cmd": ["rm", "-rf", "/"]},
+        {"cmd": ["rm", "-r", "--no-preserve-root", "-f", "--", "/"]},
         "rm -rf /; id",
         "rm -rf /&& echo pwn",
         "rm -rf /| cat",
         "'rm -rf /'",
+        "rm -rf -- /",
+        "rm -rf //",
+        "rm -rf /.",
+        "rm -rf /..",
+        "rm --recursive --force /",
+        "rm -r --no-preserve-root -f /",
+        "rm -R -f /",
     ],
 )
 def test_shield_guard_tool_call_blocks_destructive_rm_variants(arguments: dict | str) -> None:
@@ -159,7 +174,11 @@ def test_shield_guard_tool_call_blocks_destructive_rm_variants(arguments: dict |
         {"cmd": "rm -rf build/"},
         {"cmd": "rm -rf ~/subdir"},
         {"cmd": "rm -rf *.pyc"},
+        {"cmd": "rm -rf /var/tmp/x"},
+        {"cmd": ["rm", "-rf", "/tmp/safe_dir"]},
         "rm -rf /tmp/safe_dir",
+        "rm -rf /var/tmp/x",
+        "git commit -m 'handle rm -rf / safely'",
     ],
 )
 def test_shield_guard_tool_call_allows_safe_rm_paths(arguments: dict | str) -> None:
@@ -188,3 +207,42 @@ def test_guard_single_file_and_missing_path(tmp_path: Path) -> None:
 
     with pytest.raises(FileNotFoundError):
         run_guard(tmp_path / "does_not_exist.py")
+
+
+def test_guard_single_file_in_subdir_with_diff_range(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sub = repo / "sub"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+
+    sub_app = sub / "app.py"
+    other = repo / "other.py"
+    sub_app.write_text("x = 1\n", encoding="utf-8")
+    other.write_text("y = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    # Commit 2: modify sub/app.py with a vulnerability (and also touch other.py)
+    sub_app.write_text("import os\nos.system('whoami')\n", encoding="utf-8")
+    other.write_text("import os\nos.system('id')\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "vuln in sub"], check=True)
+
+    code, report, _ = run_guard(sub_app, diff_range="HEAD~1..HEAD", fail_on="high")
+    assert code == 1
+    assert report["scanned_files"] == 1
+    assert report["finding_count"] >= 1
+    assert all(f["file"] == "sub/app.py" for f in report["findings"])
+    assert any(f["rule_id"] == "OCG-PY-002" for f in report["findings"])
+
+    # Commit 3: modify only other.py; sub/app.py is unchanged in HEAD~1..HEAD
+    other.write_text("import os\nos.system('uname -a')\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "modify other only"], check=True)
+
+    code2, report2, _ = run_guard(sub_app, diff_range="HEAD~1..HEAD", fail_on="high")
+    assert code2 == 0
+    assert report2["scanned_files"] == 0
+    assert report2["finding_count"] == 0

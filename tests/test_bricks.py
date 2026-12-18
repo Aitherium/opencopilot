@@ -418,6 +418,7 @@ def test_format_receipt_attestation_and_cli_bricks_attest(
     "payload",
     [
         '{"cmd": "rm -rf /"}',
+        '{"cmd": ["rm", "-rf", "/"]}',
         "rm -rf /; id",
         "rm -rf /&& echo done",
         "rm -rf /| cat",
@@ -428,6 +429,13 @@ def test_format_receipt_attestation_and_cli_bricks_attest(
         "rm -rf *",
         "rm -fr /",
         'rm -rf "/"',
+        "rm -rf -- /",
+        "rm -rf //",
+        "rm -rf /.",
+        "rm -rf /..",
+        "rm --recursive --force /",
+        "rm -r --no-preserve-root -f /",
+        "rm -R -f /",
     ],
 )
 def test_microsec_triage_blocks_destructive_rm_variants(payload: str) -> None:
@@ -442,10 +450,13 @@ def test_microsec_triage_blocks_destructive_rm_variants(payload: str) -> None:
     [
         "rm -rf /tmp/testdir",
         '{"cmd": "rm -rf /tmp/safe_dir"}',
+        '{"cmd": ["rm", "-rf", "/tmp/safe_dir"]}',
         "rm -rf ./build",
         "rm -rf build/",
         "rm -rf ~/subdir",
         "rm -rf *.tmp",
+        "rm -rf *.pyc",
+        "rm -rf /var/tmp/x",
     ],
 )
 def test_microsec_triage_allows_safe_rm_paths(payload: str) -> None:

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .client import _ssl_context_for_url, probe_router_8150
+from .shield import find_destructive_rm
 
 BRICK_ALIASES: dict[str, str] = {
     "awroutine": "awrise",
@@ -261,18 +262,23 @@ def probe_bricks(*, probe_planes: bool = True) -> dict[str, Any]:
 def microsec_triage(payload: str, *, upper_verdict: bool = False) -> dict[str, Any]:
     import re
 
-    low = (payload or "").lower()
+    raw_payload = payload or ""
+    low = raw_payload.lower()
+    findings: list[dict[str, Any]] = []
+
+    m_pipe = re.search(r"(?:curl|wget)[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b", low)
+    if m_pipe:
+        findings.append({"rule_id": "OCS-MSEC-001", "matched": m_pipe.group(0)[:80], "severity": "high"})
+
+    rm_hit = find_destructive_rm(raw_payload)
+    if rm_hit:
+        findings.append({"rule_id": "OCS-MSEC-002", "matched": rm_hit[:80], "severity": "high"})
+
     patterns = (
-        ("OCS-MSEC-001", r"(?:curl|wget)[^\n|]*\|\s*(?:sudo\s+)?(?:ba)?sh\b"),
-        (
-            "OCS-MSEC-002",
-            r"""\brm\s+(?:--no-preserve-root\s+)?(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r)(?:\s+--no-preserve-root)?\s+(?:\\?["'])?(?:~/?|/|\*)(?:[\s"'`;&|)}\\]|$|\*)""",
-        ),
         ("OCS-MSEC-003", r"\bchmod\s+(?:-r\s+)?777\b"),
         ("OCS-MSEC-004", r"\b(?:disable\s+firewall|ufw\s+disable|iptables\s+-f)\b"),
         ("OCS-MSEC-005", r"(?:cat|base64)\s+[^\n]*(?:~/.ssh/id_|\.aws/credentials)|printenv\s*\|\s*curl"),
     )
-    findings = []
     for rid, pat in patterns:
         m = re.search(pat, low)
         if m:
