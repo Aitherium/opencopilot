@@ -8,7 +8,7 @@ import os
 import sys
 
 from . import __version__
-from .bricks import install_command, microsec_triage, probe_bricks, run_brick
+from .bricks import install_command, microsec_triage, probe_bricks, run_brick, verify_futures
 from .client import (
     OPENCOPILOT_MANIFEST_URL,
     PRESETS,
@@ -72,10 +72,15 @@ def build_parser() -> argparse.ArgumentParser:
         "bricks",
         help="Inspect or invoke the 7 cognitive bricks (awpredict, awm, awgraph, awrepl, awrecurse, awgit, awrise/awroutine), MicroSec, awneuron, awmodel, awharness & awengine",
     )
-    p_bricks.add_argument("action", nargs="?", default="status", choices=["status", "install-cmd", "triage", "run"])
+    p_bricks.add_argument("action", nargs="?", default="status", choices=["status", "install-cmd", "triage", "run", "verify"])
     p_bricks.add_argument("--brick", default="", help="Target brick name for 'run' (supports awroutine alias)")
     p_bricks.add_argument("--subaction", default="status", help="Subcommand to pass to the brick")
     p_bricks.add_argument("--target", default="", help="Query, path, or payload for run/triage")
+    p_bricks.add_argument("--goal", default="", help="Goal description for 'verify'")
+    p_bricks.add_argument("--candidates-json", default="", help="JSON array of candidate futures for 'verify'")
+    p_bricks.add_argument("--cwd", default=".", help="Working directory for empirical probes")
+    p_bricks.add_argument("--no-shell", action="store_true", help="Disable shell probes during 'verify'")
+    p_bricks.add_argument("--no-neurons", action="store_true", help="Skip neuron swarm during 'verify'")
     p_bricks.add_argument("--no-planes", action="store_true", help="Skip live local world-model plane HTTP probe")
     p_bricks.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
@@ -216,6 +221,24 @@ def main(argv: list[str] | None = None) -> int:
             res = microsec_triage(args.target)
             print(json.dumps(res, indent=2) if args.as_json else f"{res['verdict'].upper()} (findings={len(res['findings'])})")
             return 0 if res["ok"] else 1
+        if args.action == "verify":
+            if not args.candidates_json:
+                print(json.dumps({"ok": False, "error": "Provide --candidates-json for opencopilot bricks verify"}))
+                return 2
+            try:
+                cands = json.loads(args.candidates_json)
+            except ValueError as exc:
+                print(json.dumps({"ok": False, "error": f"Invalid --candidates-json: {exc}"}))
+                return 2
+            res = verify_futures(
+                args.goal or args.target or "verify candidate futures",
+                cands,
+                cwd=args.cwd,
+                allow_shell_probes=not args.no_shell,
+                enable_neurons=not args.no_neurons,
+            )
+            print(json.dumps(res, indent=2) if args.as_json else res.get("llm_brief") or json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
         if args.action == "run":
             if not args.brick:
                 print(json.dumps({"ok": False, "error": "Provide --brick <name> for opencopilot bricks run"}))
