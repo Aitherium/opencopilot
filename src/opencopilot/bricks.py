@@ -364,7 +364,7 @@ def _paint(text: str, *codes: str, use_ansi: bool) -> str:
 
 def _prob_bar(prob: float, width: int = 6) -> str:
     clamped = max(0.0, min(1.0, float(prob)))
-    filled = int(round(clamped * width))
+    filled = round(clamped * width)
     return ("█" * filled) + ("░" * (width - filled))
 
 
@@ -972,12 +972,18 @@ def verify_futures(
         logit = math.log(max(1e-4, min(1.0 - 1e-4, prior)) / (1.0 - max(1e-4, min(1.0 - 1e-4, prior))))
         ran_probe = False
 
-        def _run_py_probe(exec_cwd: str) -> None:
+        def _run_py_probe(
+            exec_cwd: str,
+            *,
+            _py_probe: str = py_probe,
+            _worked: list[str] = worked,
+            _failed: list[str] = failed,
+        ) -> None:
             nonlocal ran_probe, logit
-            if not py_probe.strip():
+            if not _py_probe.strip():
                 return
             ran_probe = True
-            wrapped = "import os as _os, sys as _sys\n_sys.path.insert(0, _os.getcwd())\n" + py_probe
+            wrapped = "import os as _os, sys as _sys\n_sys.path.insert(0, _os.getcwd())\n" + _py_probe
             probe_timeout = 8 if timeout >= 8 else max(0.1, float(timeout))
             try:
                 proc = subprocess.run(
@@ -994,18 +1000,18 @@ def verify_futures(
                 )
             except subprocess.TimeoutExpired as exc:
                 logit -= 2.4
-                failed.append(f"python_probe timed out after {exc.timeout}s")
+                _failed.append(f"python_probe timed out after {exc.timeout}s")
                 return
             except (subprocess.SubprocessError, OSError) as exc:
                 logit -= 2.4
-                failed.append(f"python_probe error: {exc}")
+                _failed.append(f"python_probe error: {exc}")
                 return
             if proc.returncode == 0:
                 logit += 1.6
-                worked.append(f"python_probe exit=0 ({proc.stdout.strip()[:100]})")
+                _worked.append(f"python_probe exit=0 ({proc.stdout.strip()[:100]})")
             else:
                 logit -= 2.4
-                failed.append(f"python_probe exit={proc.returncode} ({proc.stderr.strip()[:100]})")
+                _failed.append(f"python_probe exit={proc.returncode} ({proc.stderr.strip()[:100]})")
 
         if file_edits:
             with tempfile.TemporaryDirectory(prefix="opencopilot-universe-") as sandbox_dir:

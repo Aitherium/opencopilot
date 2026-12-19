@@ -215,7 +215,7 @@ def resolve_router_url(router: str = "local") -> str:
         return _normalize_v1_base_url(env_url)
     if router == "aitherium":
         return DEFAULT_CLOUD_ROUTER
-    if router.startswith("http://") or router.startswith("https://"):
+    if router.startswith(("http://", "https://")):
         return _normalize_v1_base_url(router)
     if env_url:
         return _normalize_v1_base_url(env_url)
@@ -240,7 +240,7 @@ def render_client_config(
         snippet = "\n".join(
             [
                 f"# Route Claude Code through OpenCopilot + Aither Router ({p['label']})",
-                f'export ANTHROPIC_BASE_URL="{base_url[:-3] if base_url.endswith("/v1") else base_url}"',
+                f'export ANTHROPIC_BASE_URL="{base_url.removesuffix("/v1")}"',
                 'export ANTHROPIC_AUTH_TOKEN="${AITHER_ROUTER_KEY:-local-sovereign}"',
                 f'export ANTHROPIC_MODEL="{model_id}"',
                 f'curl -sS -X PUT "{fusion_url}/policy" \\',
@@ -364,7 +364,7 @@ def _http_json(
         raw = exc.read().decode("utf-8", errors="replace")
         try:
             body = json.loads(raw)
-        except Exception:
+        except ValueError:
             body = {"error": raw[:300]}
         return exc.code, body
 
@@ -406,8 +406,15 @@ def probe_endpoint(url: str, timeout: float = 5.0) -> dict[str, Any]:
             try:
                 status, body = _http_json(alt_url, method="GET", timeout=timeout)
                 return {"url": alt_url, "ok": 200 <= status < 300, "status": status, "keys": list(body.keys())[:6]}
-            except Exception:
-                pass
+            except (
+                ssl.SSLError,
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+                ValueError,
+            ) as alt_exc:
+                return {"url": url, "ok": False, "status": 0, "error": f"{exc}; fallback {alt_scheme}: {alt_exc}"}
         return {"url": url, "ok": False, "status": 0, "error": str(exc)}
-    except Exception as exc:
+    except ValueError as exc:
         return {"url": url, "ok": False, "status": 0, "error": str(exc)}

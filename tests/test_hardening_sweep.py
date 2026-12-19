@@ -127,3 +127,21 @@ def test_pass2_fuzz_nul_file_edits_and_non_string_triage_and_limit(
     # Non-int limit to list_receipts must not crash with ValueError
     lr = bricks.list_receipts(limit="not-an-int")  # type: ignore[arg-type]
     assert lr["ok"] is True
+
+
+def test_polish_guard_cli_nonexistent_path_returns_exit_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Polish pass: opencopilot guard <nonexistent> exits cleanly with code 2 (no unhandled traceback)."""
+    missing = str(tmp_path / "does_not_exist_target")
+
+    rc_json = cli.main(["guard", missing, "--format", "json"])
+    assert rc_json == 2
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["ok"] is False
+    assert "does not exist" in out_json["error"].lower()
+
+    rc_text = cli.main(["guard", missing])
+    assert rc_text == 2
+    captured = capsys.readouterr()
+    assert "does not exist" in captured.err.lower()

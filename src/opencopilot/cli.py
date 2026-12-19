@@ -174,15 +174,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "guard":
-        exit_code, _report, rendered = run_guard(
-            args.path,
-            diff_range=args.diff_range,
-            fmt=args.fmt,
-            sarif_path=args.sarif_path,
-            fail_on=args.fail_on,
-            llm_url=args.llm_url,
-            llm_model=args.llm_model,
-        )
+        try:
+            exit_code, _report, rendered = run_guard(
+                args.path,
+                diff_range=args.diff_range,
+                fmt=args.fmt,
+                sarif_path=args.sarif_path,
+                fail_on=args.fail_on,
+                llm_url=args.llm_url,
+                llm_model=args.llm_model,
+            )
+        except FileNotFoundError as exc:
+            if args.fmt == "json":
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"Error: {exc}", file=sys.stderr)
+            return 2
         print(rendered)
         return exit_code
 
