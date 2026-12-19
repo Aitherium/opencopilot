@@ -58,6 +58,24 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+def _normalize_v1_base_url(url: str) -> str:
+    """Normalize a router URL so it always ends cleanly with ``/v1`` (never ``/v1/v1``)."""
+    cleaned = (url or "").strip().rstrip("/")
+    if not cleaned:
+        return cleaned
+    if cleaned.lower().endswith("/v1"):
+        return cleaned[:-3] + "/v1"
+    return f"{cleaned}/v1"
+
+
+def _strip_v1_suffix(url: str) -> str:
+    """Strip any trailing ``/v1`` suffix from a router URL."""
+    cleaned = (url or "").strip().rstrip("/")
+    if cleaned.lower().endswith("/v1"):
+        return cleaned[:-3].rstrip("/")
+    return cleaned
+
+
 @dataclass(frozen=True)
 class RouterTarget:
     base_url: str
@@ -65,7 +83,7 @@ class RouterTarget:
 
     @property
     def fusion_base_url(self) -> str:
-        return f"{self.base_url.rstrip('/')}/fusion"
+        return f"{_normalize_v1_base_url(self.base_url)}/fusion"
 
 
 def _is_internal_tls_host(host: str | None) -> bool:
@@ -194,14 +212,14 @@ def resolve_local_router_url(*, timeout: float = 0.8) -> str:
 def resolve_router_url(router: str = "local") -> str:
     env_url = (os.environ.get("AITHER_ROUTER_URL") or os.environ.get("OPENCOPILOT_ROUTER_URL") or "").strip()
     if router == "env" and env_url:
-        return env_url.rstrip("/")
+        return _normalize_v1_base_url(env_url)
     if router == "aitherium":
         return DEFAULT_CLOUD_ROUTER
     if router.startswith("http://") or router.startswith("https://"):
-        return router.rstrip("/")
+        return _normalize_v1_base_url(router)
     if env_url:
-        return env_url.rstrip("/")
-    return resolve_local_router_url().rstrip("/")
+        return _normalize_v1_base_url(env_url)
+    return _normalize_v1_base_url(resolve_local_router_url())
 
 
 def render_client_config(

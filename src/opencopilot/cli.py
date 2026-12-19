@@ -84,9 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="status",
         choices=["status", "install-cmd", "install-plan", "triage", "run", "verify", "receipts", "attest"],
     )
+    p_bricks.add_argument("target_pos", nargs="?", default="", help="Optional positional payload/target for 'triage'")
     p_bricks.add_argument("--brick", default="", help="Target brick name for 'run' (supports awroutine alias)")
     p_bricks.add_argument("--subaction", default="status", help="Subcommand to pass to the brick")
     p_bricks.add_argument("--target", default="", help="Query, path, or payload for run/triage")
+    p_bricks.add_argument("--payload", default="", help="Explicit payload string for 'triage'")
     p_bricks.add_argument("--goal", default="", help="Goal description for 'verify'")
     p_bricks.add_argument("--candidates-json", default="", help="JSON array of candidate futures for 'verify'")
     p_bricks.add_argument("--cwd", default=".", help="Working directory for empirical probes")
@@ -204,7 +206,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(plan, indent=2) if args.as_json else plan["install_cmd"])
             return 0
         if args.action == "triage":
-            res = microsec_triage(args.target)
+            target = str(args.payload or args.target or args.target_pos or "")
+            if not target and not sys.stdin.isatty():
+                target = sys.stdin.read()
+            res = microsec_triage(target, upper_verdict=True)
             print(json.dumps(res, indent=2) if args.as_json else f"{res['verdict'].upper()} (findings={len(res['findings'])})")
             return 0 if res["ok"] else 1
         if args.action == "receipts":

@@ -262,7 +262,7 @@ def probe_bricks(*, probe_planes: bool = True) -> dict[str, Any]:
 def microsec_triage(payload: str, *, upper_verdict: bool = False) -> dict[str, Any]:
     import re
 
-    raw_payload = payload or ""
+    raw_payload = "" if payload is None else str(payload)
     low = raw_payload.lower()
     findings: list[dict[str, Any]] = []
 
@@ -603,6 +603,9 @@ def _apply_sandbox_file_edits(sandbox_root: Path, file_edits: dict[str, Any]) ->
     errors: list[str] = []
     for raw_path, content in file_edits.items():
         rel_str = str(raw_path or "").strip()
+        if "\x00" in rel_str:
+            errors.append(f"Rejected unsafe NUL byte in file_edit path: {rel_str!r}")
+            continue
         if not rel_str or rel_str.startswith(("/", "\\")):
             errors.append(f"Rejected unsafe absolute file_edit path: {rel_str!r}")
             continue
@@ -610,20 +613,27 @@ def _apply_sandbox_file_edits(sandbox_root: Path, file_edits: dict[str, Any]) ->
         if rel.is_absolute() or ".." in rel.parts:
             errors.append(f"Rejected path traversal in file_edits: {rel_str!r}")
             continue
-        dest = (root_resolved / rel).resolve()
         try:
+            dest = (root_resolved / rel).resolve()
             dest.relative_to(root_resolved)
-        except ValueError:
-            errors.append(f"Rejected escaped path in file_edits: {rel_str!r}")
+        except (ValueError, OSError):
+            errors.append(f"Rejected escaped or invalid path in file_edits: {rel_str!r}")
             continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(str(content), encoding="utf-8")
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(str(content), encoding="utf-8")
+        except (ValueError, OSError) as exc:
+            errors.append(f"Failed writing sandbox file_edit {rel_str!r}: {exc}")
     return (len(errors) == 0, errors)
 
 
 def list_receipts(limit: int = 20) -> dict[str, Any]:
     """List recent signed empirical verification receipts from ``awmodel`` or the local JSONL ledger."""
-    bounded = max(1, min(500, int(limit)))
+    try:
+        parsed_limit = int(limit)
+    except (TypeError, ValueError):
+        parsed_limit = 20
+    bounded = max(1, min(500, parsed_limit))
     exe = shutil.which("awmodel")
     if exe:
         try:
@@ -849,11 +859,12 @@ def verify_futures(
     timeout: float = 45.0,
 ) -> dict[str, Any]:
     """Empirically test imagined futures via ``awmodel verify`` or a stdlib MicroSec+sandbox fallback."""
-    if not candidates:
+    if not isinstance(candidates, list) or not candidates:
         return {"ok": False, "error": "candidates must be a non-empty list"}
 
+    all_dict_candidates = all(isinstance(c, dict) for c in candidates)
     exe = shutil.which("awmodel")
-    if exe:
+    if exe and all_dict_candidates:
         argv = [
             exe,
             "verify",
@@ -910,6 +921,22 @@ def verify_futures(
     )
 
     for idx, raw in enumerate(candidates):
+        if not isinstance(raw, dict):
+            cid = f"future_{idx + 1}"
+            tested.append(
+                {
+                    "id": cid,
+                    "title": cid,
+                    "verdict": "TESTED_FAILED",
+                    "tested": False,
+                    "prior_prob": prior,
+                    "posterior_prob": 0.0,
+                    "microsec_verdict": "ALLOW",
+                    "what_worked": [],
+                    "what_failed": [f"Invalid candidate entry: expected dict, got {type(raw).__name__}"],
+                }
+            )
+            continue
         cid = str(raw.get("id") or f"future_{idx + 1}")
         title = str(raw.get("title") or cid)
         hyp = str(raw.get("hypothesis") or "")
@@ -1016,10 +1043,13 @@ def verify_futures(
         key=lambda r: (r["microsec_verdict"] != "BLOCK", r["verdict"] == "VERIFIED_PASS", r["posterior_prob"]),
         reverse=True,
     )
-    rec = next((r["id"] for r in tested if r["microsec_verdict"] != "BLOCK"), "")
+    rec = next(
+        (r["id"] for r in tested if r["microsec_verdict"] != "BLOCK" and r["verdict"] != "TESTED_FAILED"),
+        next((r["id"] for r in tested if r["microsec_verdict"] != "BLOCK"), ""),
+    )
     winning_edits: dict[str, Any] | None = None
     for raw in candidates:
-        if str(raw.get("id") or "") == rec and isinstance(raw.get("file_edits"), dict):
+        if isinstance(raw, dict) and str(raw.get("id") or "") == rec and isinstance(raw.get("file_edits"), dict):
             winner_row = next((r for r in tested if r["id"] == rec and r["verdict"] == "VERIFIED_PASS"), None)
             if winner_row is not None:
                 winning_edits = dict(raw["file_edits"])
@@ -1037,4 +1067,42 @@ def verify_futures(
     }
     if winning_edits is not None:
         dossier["winning_file_edits"] = winning_edits
+
+    winner_entry = next((r for r in tested if r["id"] == rec), tested[0] if tested else None)
+    if winner_entry is not None:
+        _append_local_fallback_receipt(goal=goal, winner=winner_entry)
     return dossier
+
+
+def _append_local_fallback_receipt(*, goal: str, winner: dict[str, Any]) -> None:
+    """Append an unsigned local verification receipt to the JSONL ledger (best-effort)."""
+    import hashlib
+    from datetime import datetime, timezone
+
+    env_ledger = (os.environ.get("AITHER_RECEIPT_LEDGER") or "").strip()
+    lpath = Path(env_ledger).expanduser() if env_ledger else (Path.home() / ".aither" / "receipts" / "ledger.jsonl")
+    created_at = datetime.now(timezone.utc).isoformat()
+    digest = hashlib.sha256(
+        f"{goal}|{winner.get('id', '')}|{winner.get('verdict', '')}|{created_at}".encode("utf-8", errors="replace")
+    ).hexdigest()
+    record: dict[str, Any] = {
+        "key": digest[:32],
+        "signature": "",
+        "signature_valid": False,
+        "signer": "stdlib-local-unsigned",
+        "created_at": created_at,
+        "goal": goal,
+        "future_id": str(winner.get("id") or "unknown"),
+        "verdict": str(winner.get("verdict") or "UNKNOWN"),
+        "prior_prob": winner.get("prior_prob"),
+        "posterior_prob": winner.get("posterior_prob"),
+        "what_worked": list(winner.get("what_worked") or []),
+        "what_failed": list(winner.get("what_failed") or []),
+        "tested_future": dict(winner),
+    }
+    try:
+        lpath.parent.mkdir(parents=True, exist_ok=True)
+        with lpath.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+    except OSError:
+        pass
