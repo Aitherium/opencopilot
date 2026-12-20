@@ -56,12 +56,12 @@ class TestOpenCopilotClient(unittest.TestCase):
     def test_cursor_emits_valid_json(self) -> None:
         cfg = render_client_config(client="cursor", preset="balanced", router="aitherium")
         parsed = json.loads(cfg["snippet"])
-        self.assertEqual(parsed["apiBase"], "https://api.aitherium.com/v1")
+        self.assertEqual(parsed["apiBase"], "https://mcp.aitherium.com/v1")
         self.assertEqual(parsed["openawMcp"], "https://opencopilot.dev/mcp")
         self.assertEqual(parsed["fusionPreset"], "balanced")
 
     def test_resolve_router_url(self) -> None:
-        self.assertEqual(resolve_router_url("aitherium"), "https://api.aitherium.com/v1")
+        self.assertEqual(resolve_router_url("aitherium"), "https://mcp.aitherium.com/v1")
         self.assertEqual(resolve_router_url("https://example.test/v1/"), "https://example.test/v1")
 
     def test_internal_tls_host_and_ssl_context(self) -> None:

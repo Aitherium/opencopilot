@@ -10,17 +10,25 @@ from __future__ import annotations
 
 import argparse
 import ast
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .client import _ssl_context_for_url
+from .client import (
+    _normalize_v1_base_url,
+    _ssl_context_for_url,
+    resolve_auth_token,
+    resolve_default_model,
+    resolve_router_url,
+)
 
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -536,7 +544,7 @@ def scan_repository(
     *,
     diff_range: str | None = None,
     llm_url: str | None = None,
-    llm_model: str = "aitherzeal-35b",
+    llm_model: str | None = None,
     llm_api_key: str | None = None,
 ) -> dict:
     """Scan a repository (or git diff range) and return a structured report."""
@@ -604,11 +612,15 @@ def scan_repository(
     # Optional local-LLM semantic review (zero mandatory cloud call)
     llm_summary = None
     if llm_url and findings:
+        resolved_url = llm_url if str(llm_url).startswith(("http://", "https://")) else resolve_router_url(str(llm_url))
+        resolved_url = _normalize_v1_base_url(resolved_url)
+        api_key = resolve_auth_token(llm_api_key, base_url=resolved_url)
+        effective_model = llm_model or resolve_default_model(base_url=resolved_url, api_key=api_key, timeout=1.5)
         llm_summary = _run_local_llm_triage(
             findings[:12],
-            llm_url=llm_url,
-            model=llm_model,
-            api_key=llm_api_key,
+            llm_url=resolved_url,
+            model=effective_model,
+            api_key=api_key,
         )
 
     counts = {sev: 0 for sev in ("critical", "high", "medium", "low", "info")}
@@ -662,7 +674,15 @@ def _run_local_llm_triage(
         with urllib.request.urlopen(req, timeout=20, context=_ssl_context_for_url(req.full_url)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         return data["choices"][0]["message"]["content"]
-    except Exception:
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        ValueError,
+        KeyError,
+        IndexError,
+        TypeError,
+    ):
         return None
 
 
@@ -725,8 +745,10 @@ def render_markdown(report: dict) -> str:
     counts = report["counts"]
     lines = [
         "### OpenCopilot Guard — Autonomous Security Scan",
-        f"Scanned **{report['scanned_files']}** files · **{report['finding_count']}** findings "
-        f"(`{counts['critical']}` critical, `{counts['high']}` high, `{counts['medium']}` medium, `{counts['low']}` low)",
+        (
+            f"Scanned **{report['scanned_files']}** files · **{report['finding_count']}** findings "
+            f"(`{counts['critical']}` critical, `{counts['high']}` high, `{counts['medium']}` medium, `{counts['low']}` low)"
+        ),
         "",
     ]
     if not report["findings"]:
@@ -754,16 +776,18 @@ def build_guard_parser(parser: argparse.ArgumentParser | None = None) -> argpars
     p.add_argument("--sarif", default=None, dest="sarif_path", help="Also write SARIF 2.1.0 output to this file")
     p.add_argument("--fail-on", default="high", choices=["critical", "high", "medium", "low", "none"])
     p.add_argument("--llm-url", default=None, help="Optional OpenAI-compatible router URL for local semantic triage")
-    p.add_argument("--llm-model", default="aitherzeal-35b", help="Model name for optional local semantic triage")
+    p.add_argument("--llm-model", default=None, help="Model name for optional local semantic triage (defaults to ~/.aither/config.json or /v1/models)")
     return p
 
 
 def render_text(report: dict[str, Any]) -> str:
     c = report["counts"]
     lines = [
-        f"OpenCopilot Guard: scanned {report['scanned_files']} files — "
-        f"{report['finding_count']} findings "
-        f"(critical={c['critical']}, high={c['high']}, medium={c['medium']}, low={c['low']})"
+        (
+            f"OpenCopilot Guard: scanned {report['scanned_files']} files — "
+            f"{report['finding_count']} findings "
+            f"(critical={c['critical']}, high={c['high']}, medium={c['medium']}, low={c['low']})"
+        )
     ]
     for f in report["findings"]:
         lines.append(f"  [{f['severity'].upper()}] {f['rule_id']} {f['file']}:{f['line']} — {f['title']}")
@@ -778,16 +802,19 @@ def run_guard(
     sarif_path: str | Path | None = None,
     fail_on: str = "high",
     llm_url: str | None = None,
-    llm_model: str = "aitherzeal-35b",
+    llm_model: str | None = None,
     llm_api_key: str | None = None,
 ) -> tuple[int, dict[str, Any], str]:
-    api_key = llm_api_key if llm_api_key is not None else (
-        os.environ.get("AITHER_ROUTER_KEY") or os.environ.get("OPENAI_API_KEY")
-    )
+    resolved_llm_url = llm_url
+    if resolved_llm_url and not str(resolved_llm_url).startswith(("http://", "https://")):
+        resolved_llm_url = resolve_router_url(str(resolved_llm_url))
+    if resolved_llm_url:
+        resolved_llm_url = _normalize_v1_base_url(resolved_llm_url)
+    api_key = resolve_auth_token(llm_api_key, base_url=resolved_llm_url) if resolved_llm_url else llm_api_key
     report = scan_repository(
         path,
         diff_range=diff_range,
-        llm_url=llm_url,
+        llm_url=resolved_llm_url,
         llm_model=llm_model,
         llm_api_key=api_key,
     )
