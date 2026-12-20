@@ -65,9 +65,9 @@ def test_bricks_registry_and_aliases() -> None:
 
 def test_install_command_and_plan_exclude_unpublished_bricks() -> None:
     cmd = install_command()
-    for pub in ("awpredict", "awm", "awgraph", "awrepl", "awrecurse", "awgit", "awrise", "awseal", "awsettings", "awrouter"):
+    for pub in ("awpredict", "awm", "awgraph", "awrepl", "awrecurse", "awgit", "awrise", "awneuron", "awmodel", "awseal", "awsettings", "awrouter"):
         assert pub in cmd
-    for unpub in ("awpatch", "awneuron", "awmodel", "awharness", "awengine"):
+    for unpub in ("awpatch", "awharness", "awengine"):
         assert unpub not in cmd
 
     cmd_all = install_command(include_optional=True)
@@ -76,17 +76,15 @@ def test_install_command_and_plan_exclude_unpublished_bricks() -> None:
 
     plan = install_plan()
     assert plan["ok"] is True
-    assert len(plan["pypi_packages"]) == 10
+    assert len(plan["pypi_packages"]) == 12
     assert {item["id"] for item in plan["optional_monorepo_bricks"]} == {
         "microsec",
-        "awneuron",
-        "awmodel",
         "awharness",
         "awengine",
     }
 
     with mock.patch("opencopilot.bricks.shutil.which", return_value=None):
-        missing_opt = run_brick("awmodel", "status")
+        missing_opt = run_brick("awharness", "status")
         assert missing_opt["ok"] is False
         assert "not published on PyPI" in missing_opt["fix"]
         missing_pub = run_brick("awseal", "status")
@@ -116,16 +114,50 @@ def test_cli_bricks_and_init_awsh(capsys: object) -> None:
     assert rc == 0
     data = json.loads(capsys.readouterr().out)  # type: ignore[attr-defined]
     assert data["total_count"] == 15
-    assert data["pypi_total_count"] == 10
+    assert data["pypi_total_count"] == 12
     assert data["bricks"]["awseal"]["pypi_published"] is True
-    assert data["bricks"]["awmodel"]["pypi_published"] is False
-    assert data["bricks"]["awmodel"]["optional"] is True
+    assert data["bricks"]["awmodel"]["pypi_published"] is True
+    assert data["bricks"]["awmodel"]["optional"] is False
+    assert data["bricks"]["awneuron"]["pypi_published"] is True
+    assert data["bricks"]["awneuron"]["optional"] is False
+    assert data["bricks"]["awharness"]["pypi_published"] is False
+    assert data["bricks"]["awharness"]["optional"] is True
 
     cfg = render_client_config(client="awsh", preset="sovereign", router="local")
     assert "AITHER_COGNITIVE_BRICKS" in cfg["snippet"]
     assert "microsec" in cfg["snippet"]
     assert "awrouter" in cfg["snippet"]
     assert probe_bricks(probe_planes=False)["total_count"] == 15
+
+
+def test_probe_bricks_finds_local_bin_and_uv_tool_version_without_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AITHER_HOME_OVERRIDE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "")
+
+    tool_root = tmp_path / ".local" / "share" / "uv" / "tools" / "awneuron"
+    tool_bin = tool_root / "bin"
+    tool_bin.mkdir(parents=True)
+    real_exe = tool_bin / "awneuron"
+    real_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    real_exe.chmod(0o755)
+
+    di = tool_root / "lib" / "python3.12" / "site-packages" / "awneuron-0.3.0.dist-info"
+    di.mkdir(parents=True)
+    (di / "METADATA").write_text("Metadata-Version: 2.1\nName: awneuron\nVersion: 0.3.0\n", encoding="utf-8")
+
+    local_bin = tmp_path / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    shim = local_bin / "awneuron"
+    shim.symlink_to(real_exe)
+
+    monkeypatch.setattr("opencopilot.bricks._find_spec_safe", lambda _m: False)
+    res = probe_bricks(probe_planes=False)
+    row = res["bricks"]["awneuron"]
+    assert row["ready"] is True
+    assert row["cli"] == str(shim)
+    assert row["version"] == "0.3.0"
+    assert row["pypi_published"] is True
 
 
 def test_probe_bricks_handles_find_spec_value_error_and_offline_planes() -> None:

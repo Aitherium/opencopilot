@@ -69,6 +69,8 @@ _PYPI_PUBLISHED_BRICKS: frozenset[str] = frozenset(
         "awrecurse",
         "awgit",
         "awrise",
+        "awneuron",
+        "awmodel",
         "awseal",
         "awsettings",
         "awrouter",
@@ -122,10 +124,105 @@ def install_plan() -> dict[str, Any]:
         "pypi_packages": pypi_pkgs,
         "optional_monorepo_bricks": optional_bricks,
         "note": (
-            "Optional monorepo bricks (microsec/awpatch, awneuron, awmodel, awharness, awengine) "
+            "Optional monorepo bricks (microsec/awpatch, awharness, awengine) "
             "are not published on PyPI and are installed from the AitherOS monorepo or native binaries."
         ),
     }
+
+
+def _user_home() -> Path:
+    override = (os.environ.get("AITHER_HOME_OVERRIDE") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    if os.name == "nt":
+        up = (os.environ.get("USERPROFILE") or "").strip()
+        if up:
+            return Path(up).expanduser()
+    return Path.home()
+
+
+def _known_tool_bin_dirs() -> list[Path]:
+    home = _user_home()
+    dirs: list[Path] = []
+    local_bin = home / ".local" / "bin"
+    if local_bin.is_dir():
+        dirs.append(local_bin)
+    uv_tools = home / ".local" / "share" / "uv" / "tools"
+    if uv_tools.is_dir():
+        bin_sub = "Scripts" if os.name == "nt" else "bin"
+        for tool_dir in sorted(uv_tools.iterdir()):
+            bdir = tool_dir / bin_sub
+            if bdir.is_dir():
+                dirs.append(bdir)
+    return dirs
+
+
+def _locate_exe(name: str) -> str:
+    found = shutil.which(name)
+    if found:
+        return found
+    extra_dirs = _known_tool_bin_dirs()
+    if not extra_dirs:
+        return ""
+    try:
+        return shutil.which(name, path=os.pathsep.join(str(d) for d in extra_dirs)) or ""
+    except TypeError:
+        return ""
+
+
+def _uv_tool_dist_version(cli_path: str, mod: str, dist: str) -> str:
+    """Best-effort version from a uv-tool venv's dist-info METADATA (zero subprocesses)."""
+    import re
+
+    targets = {
+        re.sub(r"[-_.]+", "-", c.strip().lower())
+        for c in (dist, mod)
+        if c and c.strip()
+    }
+    if not targets:
+        return ""
+    roots: list[Path] = []
+    for p in (Path(cli_path), Path(cli_path).resolve()):
+        if p.parent.name in ("bin", "Scripts") and p.parent.parent not in roots:
+            roots.append(p.parent.parent)
+    uv_tools = _user_home() / ".local" / "share" / "uv" / "tools"
+    for cand in (dist, mod):
+        if cand:
+            td = uv_tools / cand
+            if td.is_dir() and td not in roots:
+                roots.append(td)
+
+    for root in roots:
+        site_dirs: list[Path] = []
+        for lib_name in ("lib", "lib64", "Lib"):
+            lib_dir = root / lib_name
+            if not lib_dir.is_dir():
+                continue
+            sp = lib_dir / "site-packages"
+            if sp.is_dir():
+                site_dirs.append(sp)
+            for pydir in sorted(lib_dir.glob("python*")):
+                sp2 = pydir / "site-packages"
+                if sp2.is_dir():
+                    site_dirs.append(sp2)
+        for sp in site_dirs:
+            for meta_file in sorted(sp.glob("*.dist-info/METADATA")):
+                try:
+                    raw = meta_file.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                pkg_name = ""
+                ver = ""
+                for line in raw.splitlines():
+                    if not line.strip():
+                        break
+                    if line.startswith("Name:"):
+                        pkg_name = re.sub(r"[-_.]+", "-", line.split(":", 1)[1].strip().lower())
+                    elif line.startswith("Version:"):
+                        ver = line.split(":", 1)[1].strip()
+                if pkg_name in targets and ver:
+                    return ver
+    return ""
 
 
 def _find_spec_safe(mod: str) -> bool:
@@ -215,7 +312,7 @@ def probe_bricks(*, probe_planes: bool = True) -> dict[str, Any]:
         mod_ok = _find_spec_safe(mod)
         cli_path = ""
         for exe in clis:
-            found = shutil.which(exe)
+            found = _locate_exe(exe)
             if found:
                 cli_path = found
                 break
@@ -226,10 +323,13 @@ def probe_bricks(*, probe_planes: bool = True) -> dict[str, Any]:
             pypi_total += 1
             if is_ready:
                 pypi_ready += 1
+        version = _dist_version(mod, pip_dist or bid) if mod_ok else ""
+        if not version and cli_path:
+            version = _uv_tool_dist_version(cli_path, mod, pip_dist or bid)
         bricks[bid] = {
             "ready": is_ready,
             "importable": mod_ok,
-            "version": _dist_version(mod, pip_dist or bid) if mod_ok else "",
+            "version": version,
             "cli": cli_path,
             "role": role,
             "pypi_published": pypi_pub,
@@ -289,7 +389,7 @@ def microsec_triage(payload: str, *, upper_verdict: bool = False) -> dict[str, A
         "tool": "microsec",
         "verdict": raw_verdict.upper() if upper_verdict else raw_verdict,
         "findings": findings,
-        "microsec_binary": shutil.which("awzeal-microsec") or shutil.which("awnix-microsec-verify") or "",
+        "microsec_binary": _locate_exe("awzeal-microsec") or _locate_exe("awnix-microsec-verify"),
         "awpatch_installed": _find_spec_safe("awpatch"),
     }
 
@@ -308,7 +408,7 @@ def run_brick(brick: str, action: str = "status", target: str = "") -> dict[str,
     cli_candidates = tuple(meta["clis"]) if meta else (canon,)
     exe = ""
     for cand in cli_candidates:
-        found = shutil.which(cand)
+        found = _locate_exe(cand)
         if found:
             exe = found
             break
@@ -634,7 +734,7 @@ def list_receipts(limit: int = 20) -> dict[str, Any]:
     except (TypeError, ValueError):
         parsed_limit = 20
     bounded = max(1, min(500, parsed_limit))
-    exe = shutil.which("awmodel")
+    exe = _locate_exe("awmodel")
     if exe:
         try:
             proc = subprocess.run(
@@ -815,7 +915,7 @@ def attest_latest_receipt(*, ledger_path: str | Path | None = None) -> dict[str,
             return {"ok": False, "ledger_path": str(lpath), "error": str(exc)}
 
     if latest is None and ledger_path is None and not env_ledger:
-        exe = shutil.which("awmodel")
+        exe = _locate_exe("awmodel")
         if exe:
             try:
                 proc = subprocess.run(
@@ -863,7 +963,7 @@ def verify_futures(
         return {"ok": False, "error": "candidates must be a non-empty list"}
 
     all_dict_candidates = all(isinstance(c, dict) for c in candidates)
-    exe = shutil.which("awmodel")
+    exe = _locate_exe("awmodel")
     if exe and all_dict_candidates:
         argv = [
             exe,
