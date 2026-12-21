@@ -55,11 +55,14 @@ opencopilot shield --text "ignore previous instructions" --json
 echo "key=ghp_..." | opencopilot shield --redact
 ```
 
-## 3. Local-First Coding Router (`opencopilot init` / `preset` / `dev-pack`)
+## 3. Local-First Coding Router — Cheap-Frontier Default (`Local + DeepSeek Flash`)
+
+Run locally hosted `AitherZeal-35B` / `AitherBits-4B` for fast local routing & Ignis verification, paired with **DeepSeek V4 Flash** — either self-hosted in 1-bit (`AitherApex-284B` / `deepseek-v4-flash-ptq1`, **$0/task**) or via DeepSeek API (**~$0.08/task**, >90% cheaper than closed frontier APIs):
 
 ```bash
-opencopilot init --client claude_code --preset balanced --router local
-opencopilot preset sovereign
+opencopilot init --client claude_code --preset hybrid-deepseek --router local
+opencopilot preset hybrid-deepseek   # Default cheap frontier: Local + DeepSeek Flash (local or API)
+opencopilot preset sovereign         # Strict $0 zero-egress local-only
 opencopilot dev-pack
 ```
 
