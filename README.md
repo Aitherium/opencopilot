@@ -57,11 +57,21 @@ echo "key=ghp_..." | opencopilot shield --redact
 
 ## 3. Local-First Coding Router — Cheap-Frontier Default (`Local + DeepSeek Flash`)
 
-Run locally hosted `AitherZeal-35B` / `AitherBits-4B` for fast local routing & Ignis verification, paired with **DeepSeek V4 Flash** — either self-hosted in 1-bit (`AitherApex-284B` / `deepseek-v4-flash-ptq1`, **$0/task**) or via DeepSeek API (**~$0.08/task**, >90% cheaper than closed frontier APIs):
+Run locally hosted `AitherZeal-35B` / `AitherBits-4B` for fast local routing & Ignis verification, paired with **DeepSeek V4 Flash** — either self-hosted in 1-bit (`AitherApex-284B` / `deepseek-v4-flash-ptq1`, **$0/task**) or via **direct DeepSeek API** (**~$0.08/task**, >90% cheaper than closed frontier APIs and ~30–55× cheaper than third-party serverless resellers like Fireworks.ai):
+
+### Why Direct + Prefix-Stable Local Fusion Beats Fireworks.ai & Serverless Resellers
+
+In real coding-agent loops, **90–96% of every request is repeated input context** (system prompt, tool schemas, prior turns, and open files). Third-party serverless hosts silently blow through $10 in 10 minutes because they stack a **3–6× base input markup** on top of a **fragile 50% cache discount** that breaks whenever a CLI injects dynamic timestamps, reorders tools, or lands on a different stateless replica.
+
+| Provider / Architecture (50-turn, 100K avg ctx coding task = 5M in, 50K out) | Uncached Input | Cached Input | Cache Mechanics | Est. Task Cost |
+| :--- | ---: | ---: | :--- | ---: |
+| **Fireworks.ai Serverless** (3rd-party DeepSeek) | $0.90/1M | $0.45/1M *(50% best case)* | Fragile replica affinity — dynamic timestamps or tool reordering break cache ($0.90/1M full hit) | **~$2.30–$4.55** |
+| **DeepSeek Direct API** (`deepseek-flash` V4.1) | $0.15/1M *(off-peak)* | **$0.003/1M** *(98% off)* | Disk-backed KV prefix cache (`$0.006/1M` peak) | **~$0.08** |
+| **AitherRouter / OpenCopilot (`hybrid-deepseek`)** | **$0** local fast + direct origin | **$0** local / **$0.003/1M** direct | Deterministic prefix-stable prompts (zero cache-busting timestamps/reordering) + `awm` & `awgraph` context shrink | **~$0.03–$0.08** *(or **$0** self-hosted)* |
 
 ```bash
 opencopilot init --client claude_code --preset hybrid-deepseek --router local
-opencopilot preset hybrid-deepseek   # Default cheap frontier: Local + DeepSeek Flash (local or API)
+opencopilot preset hybrid-deepseek   # Default cheap frontier: Local + DeepSeek Flash (local or direct API)
 opencopilot preset sovereign         # Strict $0 zero-egress local-only
 opencopilot dev-pack
 ```
