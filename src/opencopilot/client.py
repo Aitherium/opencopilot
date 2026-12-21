@@ -87,6 +87,30 @@ PRESETS: dict[str, dict[str, Any]] = {
         "builder_model": "aitherbits-4b-v3-omni",
         "closer_model": "aitherbits-4b-v3-omni",
     },
+    "hybrid-deepseek": {
+        "id": "hybrid-deepseek",
+        "label": "Hybrid Local + DeepSeek (~$0.15/task)",
+        "max_task_cost_usd": 1.0,
+        "model": "aither-fusion-hybrid-deepseek",
+        "requires_byok": True,
+        "allow_cloud_egress": True,
+        "fast_model": "aitherbits-4b-v3-omni",
+        "architect_model": "deepseek-chat",
+        "builder_model": "deepseek-chat",
+        "closer_model": "deepseek-reasoner",
+    },
+    "hybrid-neon": {
+        "id": "hybrid-neon",
+        "label": "Hybrid Local + Gemini 4 Neon (~$0.18/task)",
+        "max_task_cost_usd": 1.0,
+        "model": "aither-fusion-hybrid-neon",
+        "requires_byok": True,
+        "allow_cloud_egress": True,
+        "fast_model": "aitherbits-4b-v3-omni",
+        "architect_model": "gemini-4-neon",
+        "builder_model": "gemini-4-neon",
+        "closer_model": "gemini-4-neon",
+    },
     "hybrid-deepseek-neon": {
         "id": "hybrid-deepseek-neon",
         "label": "Hybrid Local + DeepSeek Flash + Gemini Neon (~$0.20/task)",
@@ -691,13 +715,15 @@ def resolve_default_model(
     timeout: float = 1.5,
 ) -> str:
     """Resolve the active default model from preset, env, ``~/.aither/config.json``, or ``/v1/models``."""
-    if preset in ("balanced", "max", "fast", "hybrid-deepseek-neon", "cloud-byok"):
+    if preset in ("balanced", "max", "fast", "hybrid-deepseek", "hybrid-neon", "hybrid-deepseek-neon", "cloud-byok"):
         if not base_url:
             return str(PRESETS[preset]["model"])
         parsed = urllib.parse.urlparse(base_url)
         host = (parsed.hostname or "").strip().lower()
         if parsed.port == 8150 or host.endswith("aitherium.com") or (
-            preset == "cloud-byok" and host.endswith(("deepseek.com", "googleapis.com"))
+            preset in ("hybrid-deepseek", "cloud-byok") and host.endswith("deepseek.com")
+        ) or (
+            preset in ("hybrid-neon", "cloud-byok") and host.endswith("googleapis.com")
         ):
             return str(PRESETS[preset]["model"])
 
@@ -866,7 +892,11 @@ def render_client_config(
         return {"client": client, "filename": "Discord slash commands", "snippet": snippet}
 
     if client == "awdk":
-        if preset in ("hybrid-deepseek-neon", "cloud-byok"):
+        if preset == "hybrid-deepseek":
+            byok_line = "adk keys set deepseek <key>"
+        elif preset == "hybrid-neon":
+            byok_line = "adk keys set google <key>  # or adk auth add google-ai-ultra"
+        elif preset in ("hybrid-deepseek-neon", "cloud-byok"):
             byok_line = "adk keys set deepseek <key> && adk keys set google <key>  # or adk auth add google-ai-ultra"
         elif p["requires_byok"]:
             byok_line = "adk secret set OPENROUTER_API_KEY --stdin"

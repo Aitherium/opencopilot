@@ -599,3 +599,20 @@ def test_preset_allow_cloud_egress_and_unreachable_router_no_traceback(
     assert sub_out["response"]["ok"] is False
     assert isinstance(sub_out["response"]["error"], str) and sub_out["response"]["error"]
 
+
+def test_hybrid_deepseek_and_hybrid_neon_preset_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("AITHER_HOME", str(tmp_path))
+    for preset, expected_model in (
+        ("hybrid-deepseek", "aither-fusion-hybrid-deepseek"),
+        ("hybrid-neon", "aither-fusion-hybrid-neon"),
+    ):
+        assert preset in client.PRESETS
+        assert client.resolve_default_model(preset=preset) == expected_model
+        rc = cli.main(["init", "--client", "awdk", "--preset", preset, "--json"])
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert f"--preset {preset}" in out["snippet"]
+
+
