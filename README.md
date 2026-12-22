@@ -1,8 +1,34 @@
 # OpenCopilot (`opencopilot.dev`)
 
-**Apache-2.0 local-first AI coding router, autonomous PR/supply-chain security scanner (`opencopilot guard`), and real-time local AI firewall (`opencopilot shield`).**
+**Apache-2.0 local-first AI router, autonomous PR/supply-chain security scanner (`opencopilot guard`), and real-time local AI firewall (`opencopilot shield`) — paired with the cross-OS [`aitheros-ui`](https://github.com/Aitherium/aitheros-ui) Business & Desktop Shell.**
 
 Zero external Python dependencies. Zero mandatory cloud upload. Zero \$499/month SaaS tax.
+
+---
+
+## Desktop & Business UI (`aitheros-ui` · Hearth · AitherDesk · AitherOne)
+
+> **Looking for the non-technical UI?** `opencopilot` is the headless Apache-2.0 router, guard, and shield engine. The graphical Windows / macOS / Linux desktop shell — including **Hearth** (calm non-technical mode), **Aither Business Desk** (`aither://business`), **AitherOne** (Docs, Sheets, Slides, Proposals), and **SalesCompel CRM** — lives in [**`Aitherium/aitheros-ui`**](https://github.com/Aitherium/aitheros-ui) and [**`openaw.org/business`**](https://www.openaw.org/business).
+
+| Calm Non-Technical Shell (**Hearth · `$0` Local Only**) | Business Workflows (**SalesCompel CRM + AitherOne Proposals**) |
+| :---: | :---: |
+| ![Hearth calm desktop shell with Local Only $0 toggle](docs/screenshots/hearth-local-ai.png) | ![SalesCompel Sovereign CRM wired to AitherOne Proposals](docs/screenshots/salescompel-crm-aitherone.png) |
+
+| Privacy & Governance (**Personal ↔ Company Brain + Decision Cards**) | Agent Workforce (**`.WORKFORCE` Twins + Dynamic MCP-to-UI**) |
+| :---: | :---: |
+| ![Personal vs Company Memory isolation with Decision Card gate](docs/screenshots/company-brain-decision-gate.png) | ![.WORKFORCE Agent BeadSpace and Dynamic MCP-to-UI Forms](docs/screenshots/workforce-mcp-ui.png) |
+
+### Limiting Probabilistic Blast Radius (Sandbox Security Architecture)
+
+Because LLMs are probabilistic, every workflow enforces mechanical containment outside the model:
+
+- **Sandboxed Execution (`awrun` + Dual-Profile `AitherBrowser`):** Agents run inside isolated OCI/namespace sandboxes; agent browser automation is hard-isolated from logged-in human browser profiles and cookies.
+- **Fail-Closed Network Egress (`awwall`):** Deterministic `OUTPUT DROP` egress allowlists — in Sovereign Local mode (`$0`), outbound AI/cloud egress is blocked at the network layer (`0 bytes` sent to cloud).
+- **Real-Time AI Firewall (`opencopilot shield` + `AitherMicroSec`):** `<2ms` prompt-injection detection, secret/SSN/PII redaction before any tool call, plus a `14.8 KB` zero-libc deterministic security triage runtime.
+- **Human-in-the-Loop Side-Effect Gate (`Decision Cards`):** Agents draft and stage inside the sandbox, but external emails, invoice exports, and Personal → Company memory shares fail closed (`HTTP 428`) until a human clicks **Approve**.
+- **Zero Raw Credentials & Signed Receipts (`ZeroAuthy` + `Lockbox` + `awseal`):** Scoped per-agent OIDC/RBAC identities, ephemeral secret leases, and Ed25519-signed replayable `.anb` audit notebooks.
+
+---
 
 ## Install
 
