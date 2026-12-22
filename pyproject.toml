@@ -7,7 +7,7 @@ name = "openaw-copilot"
 version = "0.4.1"
 description = "Open-source local-first AI coding router, autonomous PR/supply-chain security guard, and AI firewall (opencopilot.dev)"
 readme = "README.md"
-license = { text = "Apache-2.0" }
+license = { text = "LicenseRef-MITNC-1.0" }
 requires-python = ">=3.10"
 dependencies = []
 
