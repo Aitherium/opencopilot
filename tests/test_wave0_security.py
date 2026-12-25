@@ -139,3 +139,18 @@ def test_ci_workflows_execute_pytest_not_unittest_discover() -> None:
         wf_text = (REPO_ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
         assert "unittest discover" not in wf_text, f"{wf_name} still uses unittest discover"
         assert re.search(r"\bpytest\b", wf_text), f"{wf_name} does not run pytest"
+
+
+def test_action_yml_uses_mktemp_and_guards_github_output() -> None:
+    action_text = (REPO_ROOT / "action.yml").read_text(encoding="utf-8")
+    assert "/tmp/ocg-report.md" not in action_text
+    assert "mktemp -d" in action_text
+    assert 'trap \'rm -rf "$TMP_DIR"\' EXIT' in action_text
+    assert 'if [ -n "${GITHUB_OUTPUT:-}" ]; then' in action_text
+
+
+def test_publish_pypi_workflow_pins_third_party_action_to_sha() -> None:
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "publish-pypi.yml").read_text(encoding="utf-8")
+    assert "pypa/gh-action-pypi-publish@release/v1" not in wf_text
+    assert re.search(r"pypa/gh-action-pypi-publish@[0-9a-f]{40}\b", wf_text)
+

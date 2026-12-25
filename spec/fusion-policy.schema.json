@@ -10,16 +10,41 @@
       "type": "string",
       "description": "Optional workspace or tenant identifier"
     },
+    "workspace_id": {
+      "type": "string",
+      "description": "Optional workspace identifier"
+    },
     "preset": {
       "type": "string",
-      "enum": ["sovereign", "balanced", "max"],
+      "enum": [
+        "byok-starter",
+        "sovereign",
+        "balanced",
+        "max",
+        "fast",
+        "local-cpu",
+        "hybrid-deepseek",
+        "hybrid-neon",
+        "hybrid-deepseek-neon",
+        "cloud-byok"
+      ],
       "description": "Routing tier preset"
+    },
+    "apply_preset_defaults": {
+      "type": "boolean",
+      "description": "Whether the router should apply default tier models and caps for the selected preset"
     },
     "max_task_cost_usd": {
       "type": "number",
       "minimum": 0,
       "maximum": 50,
-      "description": "Hard per-task USD spend cap (0.00 enforces local-only execution)"
+      "description": "Hard per-task USD spend cap (0.00 enforces local-only or platform-$0 execution)"
+    },
+    "max_task_usd": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 50,
+      "description": "Compatibility alias for max_task_cost_usd emitted by set_router_policy()"
     },
     "daily_budget_usd": {
       "type": "number",
@@ -28,8 +53,28 @@
     },
     "byok_provider": {
       "type": "string",
-      "enum": ["none", "openrouter", "openai", "anthropic", "deepseek"],
+      "enum": ["none", "openrouter", "openai", "anthropic", "deepseek", "gemini", "google"],
       "description": "Optional user-supplied cloud escalation provider"
+    },
+    "tier0_fast_model": {
+      "type": "string",
+      "description": "Optional Tier-0 fast model override"
+    },
+    "tier0_architect_model": {
+      "type": "string",
+      "description": "Optional Tier-0 architect model override"
+    },
+    "tier1_builder_model": {
+      "type": "string",
+      "description": "Optional Tier-1 builder model override"
+    },
+    "tier2_closer_model": {
+      "type": "string",
+      "description": "Optional Tier-2 closer model override"
+    },
+    "allow_cloud_egress": {
+      "type": "boolean",
+      "description": "Whether outbound cloud model escalation is permitted for this policy"
     },
     "cognitive_bricks": {
       "type": "array",

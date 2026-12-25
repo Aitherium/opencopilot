@@ -835,15 +835,28 @@ def run_guard(
 
 def main(argv: list[str] | None = None) -> int:
     args = build_guard_parser().parse_args(argv)
-    exit_code, _report, rendered = run_guard(
-        args.path,
-        diff_range=args.diff_range,
-        fmt=args.fmt,
-        sarif_path=args.sarif_path,
-        fail_on=args.fail_on,
-        llm_url=args.llm_url,
-        llm_model=args.llm_model,
-    )
+    try:
+        exit_code, _report, rendered = run_guard(
+            args.path,
+            diff_range=args.diff_range,
+            fmt=args.fmt,
+            sarif_path=args.sarif_path,
+            fail_on=args.fail_on,
+            llm_url=args.llm_url,
+            llm_model=args.llm_model,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        msg = str(exc)
+        if "bad revision" in msg.lower() or "unknown revision" in msg.lower():
+            msg = (
+                f"{msg}. Hint: ensure the base ref is fetched locally "
+                "(e.g. `git fetch origin` or `fetch-depth: 0` in actions/checkout)."
+            )
+        if args.fmt == "json":
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"Error: {msg}", file=sys.stderr)
+        return 2
     print(rendered)
     return exit_code
 

@@ -77,7 +77,7 @@ def _strip_matching_quotes(tok: str) -> str:
 
 def _is_rm_binary(tok: str) -> bool:
     clean = _strip_matching_quotes(tok).lower()
-    return clean == "rm" or clean.endswith("/bin/rm") or clean.endswith("/sbin/rm")
+    return clean == "rm" or clean.endswith(("/bin/rm", "/sbin/rm"))
 
 
 def _tokenize_shell_segments(text: str) -> list[list[str]]:

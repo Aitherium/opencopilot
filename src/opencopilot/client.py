@@ -34,11 +34,19 @@ DEFAULT_LOCAL_MODEL = "aitherzeal-35b"
 _CA_BUNDLE_CANDIDATES: tuple[Path, ...] = (
     Path.home() / ".aither" / "aithernet-ca-bundle.pem",
     Path.home() / "aithernet-ca-bundle.pem",
-    Path("/app/AitherOS/Library/Data/tls/combined-ca-bundle.pem"),
     Path("/certs/ca-chain.pem"),
 )
 
 PRESETS: dict[str, dict[str, Any]] = {
+    "byok-starter": {
+        "id": "byok-starter",
+        "label": "BYOK Starter (Zero GPU · Your Frontier Key)",
+        "max_task_cost_usd": 0.0,
+        "model": "byok-frontier",
+        "requires_byok": True,
+        "require_local_gpu": False,
+        "allow_cloud_egress": True,
+    },
     "sovereign": {
         "id": "sovereign",
         "label": "Sovereign ($0/task)",
@@ -283,7 +291,12 @@ def _profile_token(prof: dict[str, Any]) -> str | None:
 
 
 def load_aither_auth_profile() -> dict[str, Any]:
-    """Read the active non-expired profile from ``~/.aither/auth.json``."""
+    """Read the active non-expired profile from ``~/.aither/auth.json``.
+
+    Follows Contract §1 profile resolution order:
+    ``active_profile`` -> ``portal`` -> ``cloud`` -> ``local`` -> remaining URL-keyed profiles,
+    selecting the first profile yielding a valid non-placeholder, non-expired token.
+    """
     data = _read_json_dict(_aither_dir() / "auth.json")
     if not data:
         return {}
@@ -291,13 +304,12 @@ def load_aither_auth_profile() -> dict[str, Any]:
     if isinstance(profiles, dict):
         active = str(data.get("active_profile") or "").strip()
         ordered_keys: list[str] = []
-        if active and active != "local" and active in profiles:
-            ordered_keys.append(active)
+        for candidate in (active, "portal", "cloud", "local"):
+            if candidate and candidate in profiles and candidate not in ordered_keys:
+                ordered_keys.append(candidate)
         for key in profiles:
-            if key != "local" and key not in ordered_keys:
+            if key not in ordered_keys:
                 ordered_keys.append(key)
-        if "local" in profiles and "local" not in ordered_keys:
-            ordered_keys.append("local")
 
         chosen_key = ""
         chosen: dict[str, Any] | None = None
@@ -305,13 +317,17 @@ def load_aither_auth_profile() -> dict[str, Any]:
             prof = profiles.get(key)
             if not isinstance(prof, dict):
                 continue
-            if chosen is None and key != "local":
-                chosen_key, chosen = key, prof
             if _profile_token(prof):
                 chosen_key, chosen = key, prof
                 break
         if chosen is None and active and isinstance(profiles.get(active), dict):
             chosen_key, chosen = active, profiles[active]
+        if chosen is None:
+            for key in ordered_keys:
+                prof = profiles.get(key)
+                if isinstance(prof, dict):
+                    chosen_key, chosen = key, prof
+                    break
         if chosen is None:
             return {}
         merged = dict(chosen)
@@ -895,9 +911,11 @@ def render_client_config(
         if preset == "hybrid-deepseek":
             byok_line = "adk keys set deepseek <key>"
         elif preset == "hybrid-neon":
-            byok_line = "adk keys set google <key>  # or adk auth add google-ai-ultra"
+            byok_line = "adk keys set google <key>"
         elif preset in ("hybrid-deepseek-neon", "cloud-byok"):
-            byok_line = "adk keys set deepseek <key> && adk keys set google <key>  # or adk auth add google-ai-ultra"
+            byok_line = "adk keys set deepseek <key> && adk keys set google <key>"
+        elif preset == "byok-starter":
+            byok_line = "adk keys set deepseek <key>  # or: openai, anthropic, google, openrouter"
         elif p["requires_byok"]:
             byok_line = "adk secret set OPENROUTER_API_KEY --stdin"
         else:
@@ -924,7 +942,7 @@ def render_client_config(
         ]
         if tier_flags:
             awdk_lines.append(f"adk fusion configure --preset {preset} {' '.join(tier_flags)}")
-        awdk_lines.append(f'adk solve --fusion --preset {preset} "Fix the failing tests and verify with pytest"')
+        awdk_lines.append(f'adk fusion run --preset {preset} "Fix the failing tests and verify with pytest"')
         snippet = "\n".join(awdk_lines)
         return {"client": client, "filename": "shell (awdk CLI)", "snippet": snippet}
 

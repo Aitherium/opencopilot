@@ -9,9 +9,18 @@ from pathlib import Path
 import pytest
 
 from opencopilot.cli import main
-from opencopilot.guard import main as guard_main
-from opencopilot.guard import render_markdown, render_sarif, run_guard, scan_file, scan_repository
-from opencopilot.shield import guard_tool_call, main as shield_main, redact_secrets, run_shield, scan_prompt
+from opencopilot.guard import (
+    main as guard_main,
+)
+from opencopilot.guard import (
+    render_markdown,
+    render_sarif,
+    run_guard,
+    scan_file,
+    scan_repository,
+)
+from opencopilot.shield import guard_tool_call, redact_secrets, run_shield, scan_prompt
+from opencopilot.shield import main as shield_main
 
 
 def test_guard_catches_python_ast_and_secrets():

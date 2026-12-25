@@ -46,7 +46,7 @@ from .shield import build_shield_parser, run_shield
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="opencopilot",
-        description="Open-source CLI & policy client for OpenCopilot (opencopilot.dev), Aither Router, and openAW.",
+        description="Local-first CLI & policy client for OpenCopilot (opencopilot.dev), Aither Router, and openAW (MITNC-1.0).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -256,20 +256,21 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "dev-pack":
         plan = {
-            "pack": "opencopilot.dev",
+            "pack": "opencopilot-dev",
             "preset": args.preset,
             "default_model": resolve_default_model(timeout=0.6),
-            "awpack": "opencopilot.dev",
+            "awpack": "opencopilot-dev",
             "awsettings_domain": "opencopilot",
             "awskill": "opencopilot-dev-pack",
             "aitherzero_playbook": "Invoke-AitherPlaybook -Name opencopilot-dev",
             "cognitive_bricks": [row[0] for row in COGNITIVE_BRICKS],
             "quickstart": [
                 "pip install awdk openaw-copilot",
+                "uv tool install awsh-tui  # or: npm i -g @aitherium/awsh (do NOT run pip install awsh)",
                 install_command(),
-                "adk login && adk pack enable opencopilot.dev",
+                "adk login && adk pack install opencopilot-dev && adk pack enable opencopilot-dev",
                 f"opencopilot preset {args.preset}",
-                "adk harness up && awsh",
+                "adk harness ensure && awsh",
             ],
             "links": {
                 "hub": "https://opencopilot.dev",
@@ -301,11 +302,17 @@ def main(argv: list[str] | None = None) -> int:
                 llm_url=llm_url,
                 llm_model=args.llm_model,
             )
-        except FileNotFoundError as exc:
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            msg = str(exc)
+            if "bad revision" in msg.lower() or "unknown revision" in msg.lower():
+                msg = (
+                    f"{msg}. Hint: ensure the base ref is fetched locally "
+                    "(e.g. `git fetch origin` or `fetch-depth: 0` in actions/checkout)."
+                )
             if args.fmt == "json":
-                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                print(json.dumps({"ok": False, "error": msg}, indent=2))
             else:
-                print(f"Error: {exc}", file=sys.stderr)
+                print(f"Error: {msg}", file=sys.stderr)
             return 2
         print(rendered)
         return exit_code
