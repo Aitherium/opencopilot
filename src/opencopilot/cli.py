@@ -24,6 +24,7 @@ from .client import (
     OPENCOPILOT_MANIFEST_URL,
     PRESETS,
     RouterTarget,
+    _profile_token,
     load_aither_auth_profile,
     load_aither_config,
     load_aither_provider_keys,
@@ -196,9 +197,7 @@ def main(argv: list[str] | None = None) -> int:
         pkeys = load_aither_provider_keys()
         tui_env = load_tui_env()
         bearer = load_session_bearer()
-        auth_token_present = bool(
-            auth_prof.get("access_token") or auth_prof.get("token") or auth_prof.get("api_key")
-        )
+        auth_token_present = bool(_profile_token(auth_prof))
         checks = {
             "router_models": router_models,
             "aitherium_models": aitherium_models,

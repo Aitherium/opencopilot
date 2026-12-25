@@ -247,3 +247,51 @@ def test_readme_documents_collision_warnings_and_fetch_depth() -> None:
     assert "fetch-depth: 0" in readme
     assert "opencopilot doctor" in readme
     assert "opencopilot bricks status" in readme
+
+
+def test_resolve_default_model_byok_starter_overrides_local_config_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Polish: resolve_default_model(..., preset='byok-starter') returns byok-frontier even if config.json sets a local model."""
+    monkeypatch.setenv("AITHER_HOME", str(tmp_path))
+    monkeypatch.delenv("AITHER_DEFAULT_MODEL", raising=False)
+    monkeypatch.delenv("AITHER_MODEL", raising=False)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"inference_model": "aitherzeal-35b-local"}),
+        encoding="utf-8",
+    )
+    assert client.resolve_default_model(preset="byok-starter") == "byok-frontier"
+    assert client.resolve_default_model("http://127.0.0.1:8150/v1", preset="byok-starter") == "byok-frontier"
+
+
+def test_doctor_does_not_report_local_placeholder_as_authenticated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Polish: doctor uses _profile_token() so unauthenticated 'aither_root_local' placeholder reports auth_json: False."""
+    monkeypatch.setenv("AITHER_HOME", str(tmp_path))
+    for env_key in ("AITHER_ROUTER_KEY", "AITHER_API_KEY", "AITHERIUM_API_KEY"):
+        monkeypatch.delenv(env_key, raising=False)
+    (tmp_path / "auth.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "active_profile": "local",
+                "profiles": {
+                    "local": {"access_token": "aither_root_local"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with (
+        mock.patch("opencopilot.cli.probe_endpoint", return_value={"ok": True, "status": 200}),
+        mock.patch("opencopilot.cli.probe_local_endpoints", return_value=[]),
+        mock.patch("opencopilot.cli.probe_bricks", return_value={}),
+        mock.patch("opencopilot.cli.resolve_default_model", return_value="aither-auto"),
+    ):
+        rc = cli.main(["doctor"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["auth_keys_configured"]["auth_json"] is False
+    assert payload["aither_auth"]["has_token"] is False
+

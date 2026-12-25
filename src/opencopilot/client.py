@@ -731,15 +731,24 @@ def resolve_default_model(
     timeout: float = 1.5,
 ) -> str:
     """Resolve the active default model from preset, env, ``~/.aither/config.json``, or ``/v1/models``."""
-    if preset in ("balanced", "max", "fast", "hybrid-deepseek", "hybrid-neon", "hybrid-deepseek-neon", "cloud-byok"):
+    if preset in (
+        "byok-starter",
+        "balanced",
+        "max",
+        "fast",
+        "hybrid-deepseek",
+        "hybrid-neon",
+        "hybrid-deepseek-neon",
+        "cloud-byok",
+    ):
         if not base_url:
             return str(PRESETS[preset]["model"])
         parsed = urllib.parse.urlparse(base_url)
         host = (parsed.hostname or "").strip().lower()
         if parsed.port == 8150 or host.endswith("aitherium.com") or (
-            preset in ("hybrid-deepseek", "cloud-byok") and host.endswith("deepseek.com")
+            preset in ("hybrid-deepseek", "cloud-byok", "byok-starter") and host.endswith("deepseek.com")
         ) or (
-            preset in ("hybrid-neon", "cloud-byok") and host.endswith("googleapis.com")
+            preset in ("hybrid-neon", "cloud-byok", "byok-starter") and host.endswith("googleapis.com")
         ):
             return str(PRESETS[preset]["model"])
 
