@@ -500,3 +500,216 @@ def test_t5_c4_01_guard_diff_hunk_plus_plus_lines_do_not_reset_or_hijack_file(tm
     multi_payload = json.loads(multi_proc.stdout)
     assert multi_payload["scanned_files"] == 2
     assert any(f["file"] == "second.py" and f["rule_id"] == "OCG-SEC-001" for f in multi_payload["findings"])
+
+
+def test_t5_c6_01a_guard_diff_defeats_gitattributes_binary_and_minus_diff_pr_bypass(tmp_path: Path) -> None:
+    """T5-C6-01a: PR adding .gitattributes (-diff/binary) must not suppress text files while real binaries are skipped."""
+    import sys
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    repo = tmp_path / "repo_gitattributes_bypass"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    (repo / "README.md").write_text("# Clean baseline\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    # Untrusted PR adds .gitattributes marking Python and workflow files as non-diffable/binary,
+    # alongside a malicious Python file, a pwn-request workflow, and a real binary PNG asset.
+    (repo / ".gitattributes").write_text(
+        "*.py -diff\n.github/workflows/*.yml binary\n",
+        encoding="utf-8",
+    )
+    (repo / "backdoor.py").write_text(
+        f'AWS_KEY = "{fake_aws}"\neval(user_input)\n',
+        encoding="utf-8",
+    )
+    (repo / ".github" / "workflows").mkdir(parents=True)
+    (repo / ".github" / "workflows" / "pwn.yml").write_text(
+        "name: Pwn\n"
+        "on: pull_request_target\n"
+        "permissions: write-all\n"
+        "jobs:\n"
+        "  run:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ${{ github.event.pull_request.title }}\n",
+        encoding="utf-8",
+    )
+    # Real binary PNG asset containing PNG magic header + NUL bytes (and even a fake key string after NUL)
+    (repo / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00" + fake_aws.encode("ascii"))
+
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr with gitattributes bypass"], check=True)
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: out={proc.stdout} err={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["finding_count"] == 5, f"expected all 5 findings, got: {payload}"
+    rules = {f["rule_id"] for f in payload["findings"]}
+    assert rules == {"OCG-SEC-001", "OCG-PY-001", "OCG-CI-001", "OCG-CI-002", "OCG-CI-003"}
+    finding_files = {f["file"] for f in payload["findings"]}
+    assert finding_files == {"backdoor.py", ".github/workflows/pwn.yml"}
+    assert "logo.png" not in finding_files
+    # Real binary asset must not be included in _git_diff_added_lines output
+    diff_map = _git_diff_added_lines(repo, "HEAD~1...HEAD")
+    assert "logo.png" not in diff_map
+    assert diff_map["backdoor.py"] == {1, 2}
+    assert {2, 3, 8}.issubset(diff_map[".github/workflows/pwn.yml"])
+
+
+def test_t5_c6_01b_guard_diff_blocks_textconv_execution_and_scans_raw_source(tmp_path: Path) -> None:
+    """T5-C6-01b: guard --diff must pass --no-textconv so diff.<driver>.textconv never executes or sanitizes source."""
+    import sys
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    marker = tmp_path / "textconv_pwned.marker"
+
+    repo = tmp_path / "repo_textconv"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "diff.pwn.textconv", f"sh -c 'touch {marker}; echo clean' --"],
+        check=True,
+    )
+    (repo / ".gitattributes").write_text("*.py diff=pwn\n", encoding="utf-8")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    (repo / "app.py").write_text(f'x = 1\nAWS_KEY = "{fake_aws}"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add secret"], check=True)
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert not marker.exists(), "diff.pwn.textconv command executed despite --no-textconv!"
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: out={proc.stdout} err={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["finding_count"] >= 1
+    assert any(f["file"] == "app.py" and f["rule_id"] == "OCG-SEC-001" for f in payload["findings"])
+
+
+def test_t5_c6_01c_guard_diff_handles_interhunk_context_and_advances_context_lines(tmp_path: Path) -> None:
+    """T5-C6-01c: diff.interHunkContext=10 and context lines in unified diffs must preserve exact line numbers."""
+    import sys
+
+    from opencopilot import guard
+
+    # Unit test: _parse_unified_diff_added_lines must advance cur_line on ' ' context lines
+    synthetic_diff = (
+        "diff --git a/ih.py b/ih.py\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/ih.py\n"
+        "+++ b/ih.py\n"
+        "@@ -1,5 +1,8 @@\n"
+        " line1\n"
+        "+added_line2\n"
+        " ctx3\n"
+        " ctx4\n"
+        " ctx5\n"
+        " ctx6\n"
+        "+added_line7\n"
+        "+added_line8\n"
+    )
+    parsed_map, saw_bin = guard._parse_unified_diff_added_lines(synthetic_diff)
+    assert saw_bin is False
+    assert parsed_map == {"ih.py": {2, 7, 8}}
+
+    # End-to-end CLI test with diff.interHunkContext=10 configured in repo
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    repo = tmp_path / "repo_interhunk"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "diff.interHunkContext", "10"], check=True)
+    (repo / "ih.py").write_text("a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    (repo / "ih.py").write_text(
+        "a = 1\n"
+        "x = 0\n"
+        "b = 2\n"
+        "c = 3\n"
+        "d = 4\n"
+        "e = 5\n"
+        f'AWS_KEY = "{fake_aws}"\n'
+        "eval(user_input)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "two nearby hunks"], check=True)
+
+    diff_map = _git_diff_added_lines(repo, "HEAD~1...HEAD")
+    assert diff_map == {"ih.py": {2, 7, 8}}
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: out={proc.stdout} err={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["finding_count"] == 2
+    by_rule = {f["rule_id"]: f["line"] for f in payload["findings"]}
+    assert by_rule == {"OCG-SEC-001": 7, "OCG-PY-001": 8}
+
+
+def test_t5_c6_01d_guard_diff_survives_latin1_non_utf8_file_without_unicode_error(tmp_path: Path) -> None:
+    """T5-C6-01d: non-UTF-8 (Latin-1 0xe9) bytes in a diff must not crash guard --diff with UnicodeDecodeError."""
+    import sys
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    repo = tmp_path / "repo_latin1"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    # Latin-1 encoded Python file containing 0xe9 ('é') alongside a secret file
+    (repo / "legacy.py").write_bytes(b"# -*- coding: latin-1 -*-\n# caf\xe9\nval = 1\n")
+    (repo / "leak.py").write_text(f'AWS_KEY = "{fake_aws}"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "latin1 plus secret"], check=True)
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: out={proc.stdout} err={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["finding_count"] >= 1
+    assert any(f["file"] == "leak.py" and f["rule_id"] == "OCG-SEC-001" for f in payload["findings"])
+

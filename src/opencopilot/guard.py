@@ -557,6 +557,36 @@ def _parse_diff_target_path(raw: str) -> str | None:
     return None
 
 
+def _parse_unified_diff_added_lines(diff_text: str) -> tuple[dict[str, set[int]], bool]:
+    """Parse unified git diff output into ({rel_path: {added_line_numbers}}, saw_binary)."""
+    added: dict[str, set[int]] = {}
+    cur_file: str | None = None
+    cur_line = 0
+    in_hunk = False
+    saw_binary = False
+    for raw in diff_text.splitlines():
+        if raw.startswith("diff --git "):
+            cur_file = None
+            in_hunk = False
+        elif not in_hunk and (raw.startswith("Binary files ") or raw == "GIT binary patch"):
+            saw_binary = True
+        elif not in_hunk and raw.startswith("+++ "):
+            cur_file = _parse_diff_target_path(raw)
+            if cur_file is not None:
+                added.setdefault(cur_file, set())
+        elif raw.startswith("@@ "):
+            m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
+            if m:
+                cur_line = int(m.group(1))
+                in_hunk = True
+        elif in_hunk and cur_file and raw.startswith("+"):
+            added[cur_file].add(cur_line)
+            cur_line += 1
+        elif in_hunk and cur_file and raw.startswith(" "):
+            cur_line += 1
+    return added, saw_binary
+
+
 def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int]]:
     """Return {rel_path: {added_line_numbers}} for a git diff range."""
     safe_range = _validate_diff_range(diff_range)
@@ -571,40 +601,114 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
             "diff.noprefix=false",
             "-c",
             "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.interHunkContext=0",
+            "-c",
+            "diff.relative=false",
             "diff",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-color",
             "-U0",
             safe_range,
             "--",
         ],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
         check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git diff failed ({proc.returncode}): {proc.stderr.strip()}")
 
-    added: dict[str, set[int]] = {}
-    cur_file: str | None = None
-    cur_line = 0
-    in_hunk = False
-    for raw in proc.stdout.splitlines():
-        if raw.startswith("diff --git "):
-            cur_file = None
-            in_hunk = False
-        elif not in_hunk and raw.startswith("+++ "):
-            cur_file = _parse_diff_target_path(raw)
-            if cur_file is not None:
-                added.setdefault(cur_file, set())
-        elif raw.startswith("@@ "):
-            m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
-            if m:
-                cur_line = int(m.group(1))
-                in_hunk = True
-        elif in_hunk and cur_file and raw.startswith("+"):
-            added[cur_file].add(cur_line)
-            cur_line += 1
+    added, saw_binary = _parse_unified_diff_added_lines(proc.stdout)
+
+    if saw_binary:
+        names_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.relative=false",
+                "diff",
+                "--name-only",
+                "-z",
+                "--diff-filter=ACMR",
+                safe_range,
+                "--",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if names_proc.returncode != 0:
+            err = names_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git diff --name-only failed ({names_proc.returncode}): {err}")
+
+        resolved_root = repo_root.resolve()
+        masked_text_paths: list[str] = []
+        for raw_path in names_proc.stdout.split(b"\x00"):
+            if not raw_path:
+                continue
+            rel = raw_path.decode("utf-8", errors="surrogateescape")
+            if rel in added:
+                continue
+            cand = repo_root / rel
+            if cand.is_symlink():
+                continue
+            try:
+                resolved_cand = cand.resolve()
+            except OSError:
+                continue
+            if not resolved_cand.is_relative_to(resolved_root) or not resolved_cand.is_file():
+                continue
+            if _is_text_file(resolved_cand):
+                masked_text_paths.append(rel)
+
+        batch_size = 200
+        for i in range(0, len(masked_text_paths), batch_size):
+            batch = masked_text_paths[i : i + batch_size]
+            text_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "--literal-pathspecs",
+                    "-c",
+                    "core.quotePath=false",
+                    "-c",
+                    "diff.noprefix=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "-c",
+                    "diff.interHunkContext=0",
+                    "-c",
+                    "diff.relative=false",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--text",
+                    "-U0",
+                    safe_range,
+                    "--",
+                    *batch,
+                ],
+                capture_output=True,
+                encoding="utf-8",
+                errors="surrogateescape",
+                check=False,
+            )
+            if text_proc.returncode != 0:
+                raise RuntimeError(
+                    f"git diff --text failed ({text_proc.returncode}): {text_proc.stderr.strip()}"
+                )
+            extra_added, _ = _parse_unified_diff_added_lines(text_proc.stdout)
+            for path_key, line_nums in extra_added.items():
+                added.setdefault(path_key, set()).update(line_nums)
+
     return added
 
 
