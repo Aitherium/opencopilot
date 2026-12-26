@@ -626,17 +626,33 @@ def _scan_quoted_scalar_end(
     return None, n
 
 
+def _line_has_uncommented_block_colon(text: str, start: int, line_end: int) -> bool:
+    """Return True if ``text[start:line_end]`` contains an un-commented ``:`` + ws/EOL.
+
+    Such a sequence is unconditionally illegal inside any YAML 1.2 plain scalar
+    (YAML 1.2 [130] ``ns-plain-char``).
+    """
+    q = start
+    while q < line_end:
+        c = text[q]
+        if c == "#" and (q == start or text[q - 1] in (" ", "\t")):
+            return False
+        if c == ":" and (q + 1 == line_end or text[q + 1] in (" ", "\t")):
+            return True
+        q += 1
+    return False
+
+
 def _is_yaml11_mapping_sibling_line(text: str, ws: int, line_end: int) -> bool:
-    """Return True if ``text[ws:line_end]`` can start a YAML 1.1 sibling mapping entry.
+    """Return True if ``text[ws:line_end]`` is a YAML 1.1 colon-bearing sibling mapping entry.
 
     Strictly single-line ``O(line_end - ws)`` inspection used only when ``BLOCK_PLAIN``
     follows a newline/sequence trailing-colon ``&anchor:`` and encounters a line at
-    ``sp_indent == plain_parent_indent``.
+    ``sp_indent == plain_parent_indent``. Every returning-True path requires an
+    un-commented ``:`` followed by horizontal whitespace or EOL, which is provably
+    illegal in any YAML 1.2 plain scalar.
     """
     p = ws
-    if text[p] in ("-", "?"):
-        return p + 1 == line_end or text[p + 1] in (" ", "\t")
-
     while p < line_end and text[p] in ("&", "!"):
         if text[p] == "&":
             p += 1
@@ -737,15 +753,371 @@ def _is_yaml11_mapping_sibling_line(text: str, ws: int, line_end: int) -> bool:
                     return False
             q += 1
         return False
-    q = p
-    while q < line_end:
+    return _line_has_uncommented_block_colon(text, p, line_end)
+
+
+def _scan_yaml11_flow_collection_end(text: str, start: int, n: int) -> tuple[int | None, int]:
+    """Locate the matching closing ``]``/``}`` of a balanced YAML flow collection at ``start``.
+
+    Validates token-boundary quoted scalars inside the collection using ``flow_depth=1``,
+    enforces matching ``[...]``/``{...}`` delimiters, skips ``#`` comments to EOL, stops at
+    column-0 ``---``/``...`` doc markers, and returns ``(close_pos_or_None, reached_pos)``
+    in a single ``O(reached_pos - start)`` pass.
+    """
+    eol_search = _YAML_EOL_RE.search
+    stack: list[str] = []
+    q = start
+    at_col0 = False
+    while q < n:
         c = text[q]
-        if c == "#" and q > p and text[q - 1] in (" ", "\t"):
-            return False
-        if c == ":" and (q + 1 == line_end or text[q + 1] in (" ", "\t")):
-            return True
+        if at_col0 and (c == "-" or c == ".") and _is_doc_marker_at(text, q, n):
+            return None, q
+        at_col0 = False
+        if c == "\n":
+            q += 1
+            at_col0 = True
+            continue
+        if c in _YAML_LINE_BREAKS:
+            q, _ = _advance_yaml_linebreak(text, q, 1)
+            at_col0 = True
+            continue
+        if (c == '"' or c == "'") and q > start and (
+            text[q - 1] in ("[", "{", ",", ":", "?", " ", "\t") or text[q - 1] in _YAML_LINE_BREAKS
+        ):
+            close_q, scanned_to = _scan_quoted_scalar_end(text, q, n, 1)
+            if close_q is None:
+                return None, scanned_to
+            q = close_q + 1
+            continue
+        if c == "#" and q > start and (text[q - 1] in (" ", "\t") or text[q - 1] in _YAML_LINE_BREAKS):
+            m = eol_search(text, q + 1)
+            q = n if m is None else m.start()
+            continue
+        if c == "[":
+            stack.append("]")
+        elif c == "{":
+            stack.append("}")
+        elif c == "]" or c == "}":
+            if not stack or stack[-1] != c:
+                return None, q + 1
+            stack.pop()
+            if not stack:
+                return q, q + 1
         q += 1
-    return False
+    return None, n
+
+
+def _is_yaml11_qmark_sibling_block(
+    text: str,
+    ws: int,
+    line_start: int,
+    line_end: int,
+    n: int,
+    col_indent: int,
+    parent_indent: int,
+    no_close_until: dict[str, int],
+    qmark_non_v11_until: int,
+) -> tuple[bool, int]:
+    """Return ``(is_valid_yaml11_qmark_sibling, updated_qmark_non_v11_until)``.
+
+    Strictly ``O(N)`` amortized across the document:
+    - Any un-commented ``:`` + ws/EOL outside quotes/flow/block scalars terminates
+      immediately with ``True`` (illegal in YAML 1.2 plain scalars, guaranteeing
+      disjoint ``True`` scan regions across nested ``&anchor:`` constructs).
+    - Any proven YAML 1.1 syntax failure advances the monotonic watermark
+      ``qmark_non_v11_until`` so no character before the failure is ever re-scanned.
+    """
+    if ws < qmark_non_v11_until:
+        return False, qmark_non_v11_until
+
+    eol_search = _YAML_EOL_RE.search
+
+    def _next_non_blank_line(pos: int) -> tuple[int, int, int, bool, int] | None:
+        cur = pos
+        while cur < n:
+            if text[cur] == "\n":
+                cur += 1
+            else:
+                cur, _ = _advance_yaml_linebreak(text, cur, 1)
+            ls = cur
+            sp = cur
+            while sp < n and text[sp] == " ":
+                sp += 1
+            sp_ind = sp - ls
+            w = sp
+            while w < n and text[w] in (" ", "\t"):
+                w += 1
+            h_tab = w > sp
+            if w >= n:
+                return None
+            c = text[w]
+            if c == "\n" or c in _YAML_LINE_BREAKS:
+                cur = w
+                continue
+            if c == "#":
+                m_c = eol_search(text, w + 1)
+                cur = n if m_c is None else m_c.start()
+                continue
+            if sp_ind == 0 and not h_tab and (c == "-" or c == ".") and _is_doc_marker_at(text, w, n):
+                return None
+            m_e = eol_search(text, w)
+            le = n if m_e is None else m_e.start()
+            return ls, w, sp_ind, h_tab, le
+        return None
+
+    cur_ws = ws
+    cur_ls = line_start
+    cur_le = line_end
+
+    while True:
+        node_base_indent = col_indent
+        in_seq = False
+        seq_indent = -1
+        p = cur_ws + 1
+        ls = cur_ls
+        le = cur_le
+
+        while True:
+            while p < le and text[p] in (" ", "\t"):
+                p += 1
+            while p < le and text[p] in ("&", "!"):
+                if text[p] == "&":
+                    p += 1
+                    while p < le and text[p] not in (" ", "\t"):
+                        if text[p] == ":" and (p + 1 == le or text[p + 1] in (" ", "\t")):
+                            return True, qmark_non_v11_until
+                        p += 1
+                else:
+                    if p + 1 < le and text[p + 1] == "<":
+                        p += 2
+                        while p < le and text[p] != ">":
+                            p += 1
+                        if p < le and text[p] == ">":
+                            p += 1
+                    else:
+                        p += 1
+                        while p < le and text[p] not in (" ", "\t"):
+                            p += 1
+                while p < le and text[p] in (" ", "\t"):
+                    p += 1
+
+            # Nested inline '-' or '?' indicator (e.g. '? - "k"' or '? ? "k"')
+            if p < le and text[p] in ("-", "?") and (p + 1 == le or text[p + 1] in (" ", "\t")):
+                ind_col = p - ls
+                if text[p] == "-" and not in_seq:
+                    in_seq = True
+                    seq_indent = ind_col
+                node_base_indent = max(node_base_indent, ind_col)
+                p += 1
+                continue
+
+            # Empty rest-of-line after '?' / '-' / property: key node continues on next line
+            if p >= le or text[p] == "#":
+                nxt = _next_non_blank_line(le)
+                if nxt is None:
+                    return True, qmark_non_v11_until
+                nxt_ls, nxt_ws, nxt_sp, nxt_tab, nxt_le = nxt
+                if nxt_tab:
+                    if nxt_sp < parent_indent:
+                        return True, qmark_non_v11_until
+                    return False, max(qmark_non_v11_until, nxt_le)
+                if nxt_sp <= parent_indent:
+                    return True, qmark_non_v11_until
+                if nxt_sp < col_indent:
+                    return False, max(qmark_non_v11_until, nxt_le)
+                if nxt_sp == col_indent:
+                    if _is_yaml11_mapping_sibling_line(text, nxt_ws, nxt_le):
+                        return True, qmark_non_v11_until
+                    if text[nxt_ws] == "?" and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t")):
+                        cur_ws, cur_ls, cur_le = nxt_ws, nxt_ls, nxt_le
+                        break
+                    if (
+                        text[nxt_ws] == "-"
+                        and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t"))
+                        and (not in_seq or seq_indent == col_indent)
+                        and node_base_indent == col_indent
+                    ):
+                        in_seq = True
+                        seq_indent = col_indent
+                        ls, le, p = nxt_ls, nxt_le, nxt_ws + 1
+                        continue
+                    return False, max(qmark_non_v11_until, nxt_le)
+                # nxt_sp > col_indent
+                if nxt_sp <= node_base_indent:
+                    if (
+                        in_seq
+                        and nxt_sp == seq_indent
+                        and text[nxt_ws] == "-"
+                        and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t"))
+                    ):
+                        node_base_indent = seq_indent
+                        ls, le, p = nxt_ls, nxt_le, nxt_ws + 1
+                        continue
+                    return False, max(qmark_non_v11_until, nxt_le)
+                ls, le, p = nxt_ls, nxt_le, nxt_ws
+                continue
+
+            # Actual node starts at p < le
+            tok_ch = text[p]
+            pending_nxt: tuple[int, int, int, bool, int] | None = None
+            scan_pos = le
+            allow_more_indent_cont = False
+
+            if tok_ch == '"' or tok_ch == "'":
+                close_pos: int | None = None
+                if p >= no_close_until[tok_ch]:
+                    close_pos, scanned_to = _scan_quoted_scalar_end(text, p, n, 0)
+                    if close_pos is None and scanned_to > no_close_until[tok_ch]:
+                        no_close_until[tok_ch] = scanned_to
+                if close_pos is None:
+                    return False, max(qmark_non_v11_until, le)
+                m_after = eol_search(text, close_pos + 1)
+                after_le = n if m_after is None else m_after.start()
+                after = close_pos + 1
+                while after < after_le and text[after] in (" ", "\t"):
+                    after += 1
+                if after < after_le:
+                    if text[after] == ":" and (after + 1 == after_le or text[after + 1] in (" ", "\t")):
+                        return True, qmark_non_v11_until
+                    if text[after] != "#":
+                        return False, max(qmark_non_v11_until, after_le)
+                scan_pos = after_le
+            elif tok_ch == "[" or tok_ch == "{":
+                close_pos, reached = _scan_yaml11_flow_collection_end(text, p, n)
+                if close_pos is None:
+                    return False, max(qmark_non_v11_until, reached)
+                m_after = eol_search(text, close_pos + 1)
+                after_le = n if m_after is None else m_after.start()
+                after = close_pos + 1
+                while after < after_le and text[after] in (" ", "\t"):
+                    after += 1
+                if after < after_le:
+                    if text[after] == ":" and (after + 1 == after_le or text[after + 1] in (" ", "\t")):
+                        return True, qmark_non_v11_until
+                    if text[after] != "#":
+                        return False, max(qmark_non_v11_until, after_le)
+                scan_pos = after_le
+            elif tok_ch == "|" or tok_ch == ">":
+                hdr = _parse_yaml_block_header(text, p)
+                if hdr is not None:
+                    explicit_indent, _emit_end, hdr_le = hdr
+                    blk_base = node_base_indent
+                    blk_content: int | None = blk_base + explicit_indent if explicit_indent is not None else None
+                    cur = hdr_le
+                    while cur < n:
+                        if text[cur] == "\n":
+                            cur += 1
+                        else:
+                            cur, _ = _advance_yaml_linebreak(text, cur, 1)
+                        b_ls = cur
+                        b_sp = cur
+                        while b_sp < n and text[b_sp] == " ":
+                            b_sp += 1
+                        b_ind = b_sp - b_ls
+                        m_b = eol_search(text, b_sp)
+                        b_le = n if m_b is None else m_b.start()
+                        if b_sp == b_le:
+                            cur = b_le
+                            continue
+                        if b_ind == 0 and (text[b_sp] == "-" or text[b_sp] == ".") and _is_doc_marker_at(text, b_sp, n):
+                            return True, qmark_non_v11_until
+                        if blk_content is None:
+                            if b_ind <= blk_base:
+                                b_w = b_sp
+                                while b_w < b_le and text[b_w] in (" ", "\t"):
+                                    b_w += 1
+                                if b_w < b_le and text[b_w] == "#":
+                                    scan_pos = b_le
+                                else:
+                                    pending_nxt = (b_ls, b_w, b_ind, b_w > b_sp, b_le)
+                                break
+                            blk_content = b_ind
+                        elif b_ind < blk_content:
+                            b_w = b_sp
+                            while b_w < b_le and text[b_w] in (" ", "\t"):
+                                b_w += 1
+                            if b_w < b_le and text[b_w] == "#":
+                                scan_pos = b_le
+                            else:
+                                pending_nxt = (b_ls, b_w, b_ind, b_w > b_sp, b_le)
+                            break
+                        cur = b_le
+                    else:
+                        return True, qmark_non_v11_until
+                else:
+                    if _line_has_uncommented_block_colon(text, p, le):
+                        return True, qmark_non_v11_until
+                    scan_pos = le
+                    allow_more_indent_cont = True
+            else:
+                if _line_has_uncommented_block_colon(text, p, le):
+                    return True, qmark_non_v11_until
+                scan_pos = le
+                allow_more_indent_cont = True
+
+            # Step C: inspect lines after this key node until dedent / sibling / next '?' / error
+            advanced_to_next_qmark = False
+            continued_seq_item = False
+            while True:
+                if pending_nxt is not None:
+                    nxt = pending_nxt
+                    pending_nxt = None
+                else:
+                    nxt = _next_non_blank_line(scan_pos)
+                if nxt is None:
+                    return True, qmark_non_v11_until
+                nxt_ls, nxt_ws, nxt_sp, nxt_tab, nxt_le = nxt
+                if nxt_tab:
+                    if nxt_sp < parent_indent:
+                        return True, qmark_non_v11_until
+                    return False, max(qmark_non_v11_until, nxt_le)
+                if nxt_sp <= parent_indent:
+                    return True, qmark_non_v11_until
+                if nxt_sp < col_indent:
+                    return False, max(qmark_non_v11_until, nxt_le)
+                if nxt_sp > col_indent:
+                    if nxt_sp == node_base_indent and _is_yaml11_mapping_sibling_line(text, nxt_ws, nxt_le):
+                        return True, qmark_non_v11_until
+                    if (
+                        in_seq
+                        and nxt_sp == seq_indent
+                        and text[nxt_ws] == "-"
+                        and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t"))
+                    ):
+                        node_base_indent = seq_indent
+                        ls, le, p = nxt_ls, nxt_le, nxt_ws + 1
+                        continued_seq_item = True
+                        break
+                    if allow_more_indent_cont and nxt_sp > node_base_indent:
+                        if _line_has_uncommented_block_colon(text, nxt_ws, nxt_le):
+                            return True, qmark_non_v11_until
+                        scan_pos = nxt_le
+                        continue
+                    return False, max(qmark_non_v11_until, nxt_le)
+                # nxt_sp == col_indent
+                if (
+                    in_seq
+                    and seq_indent == col_indent
+                    and text[nxt_ws] == "-"
+                    and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t"))
+                ):
+                    node_base_indent = seq_indent
+                    ls, le, p = nxt_ls, nxt_le, nxt_ws + 1
+                    continued_seq_item = True
+                    break
+                if _is_yaml11_mapping_sibling_line(text, nxt_ws, nxt_le):
+                    return True, qmark_non_v11_until
+                if text[nxt_ws] == "?" and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t")):
+                    cur_ws, cur_ls, cur_le = nxt_ws, nxt_ls, nxt_le
+                    advanced_to_next_qmark = True
+                    break
+                return False, max(qmark_non_v11_until, nxt_le)
+
+            if continued_seq_item:
+                continue
+            if advanced_to_next_qmark:
+                break
+            return True, qmark_non_v11_until
 
 
 def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
@@ -788,6 +1160,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
     no_close_until: dict[str, int] = {'"': -1, "'": -1}
     amp_non_quote_until = -1
     blk_amp_non_block_until = -1
+    qmark_non_v11_until = -1
 
     eol_search = _YAML_EOL_RE.search
     flow_plain_search = _YAML_FLOW_PLAIN_STOP_RE.search
@@ -1522,7 +1895,24 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     if sp_indent == plain_parent_indent:
                         m_eol = eol_search(text, ws)
                         line_end = n if m_eol is None else m_eol.start()
-                        is_v11_sibling = _is_yaml11_mapping_sibling_line(text, ws, line_end)
+                        if (
+                            not has_tab
+                            and nxt_ch == "?"
+                            and (ws + 1 == line_end or text[ws + 1] in (" ", "\t"))
+                        ):
+                            is_v11_sibling, qmark_non_v11_until = _is_yaml11_qmark_sibling_block(
+                                text,
+                                ws,
+                                line_start,
+                                line_end,
+                                n,
+                                plain_parent_indent,
+                                amp_colon_parent_indent,
+                                no_close_until,
+                                qmark_non_v11_until,
+                            )
+                        else:
+                            is_v11_sibling = _is_yaml11_mapping_sibling_line(text, ws, line_end)
                     if not is_v11_sibling:
                         append_ch("\n")
                         out_lines.append(break_lf)

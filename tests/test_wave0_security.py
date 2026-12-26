@@ -4902,3 +4902,714 @@ def test_guard_t5_r6k_newline_seq_trailing_colon_anchor_multiline_plain_dual_mod
         assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
 
 
+def test_guard_t5_r6l_colon_free_dash_qmark_sibling_parity_dual_mode_live_git_and_dos(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 6l (T5-R6k-01): Close '-' and '?' colon-free false-break surfaces in Layer 2 without YAML 1.1 '?' regressions or O(N^2) DoS."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+
+    cases: list[tuple[str, str, str, set[int] | None, int, set[str], bool]] = [
+        # (name, base_wf, pr_wf, allowed_lines, exp_rc, exp_rules, run_live_git)
+        # D1-D4: '-' continuation lines under '&a:' (never valid YAML 1.1 mapping sibling)
+        (
+            "D1_dash_ref_bracket",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            - ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "D2_dash_run_dot",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('a\n"
+            + "          - ', 'b') || github.event\n"
+            + "          .pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "D3_dash_eol_run_dot",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('a\n"
+            + "          -\n"
+            + "          ', 'b') || github.event\n"
+            + "          .pull_request.head.sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "D4_dash_seq_plain",
+            base_prt,
+            base_prt
+            + "      - &a: echo ${{ contains('a\n"
+            + "        - ', 'b') || github.event\n"
+            + "        .pull_request.head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        # Q1-Q3 + deep '?' indicator variants in valid YAML 1.2 plain continuations
+        (
+            "Q1_qmark_ref_bracket",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q2_qmark_run_dot",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('a\n"
+            + "          ? ', 'b') || github.event\n"
+            + "          .pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q3_qmark_plain_run_dot",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('a\n"
+            + "          ? x', 'b') || github.event\n"
+            + "          .pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q4_qmark_eol_run_dot",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('a\n"
+            + "          ?\n"
+            + "          ', 'b') || github.event\n"
+            + "          .pull_request.head.sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q4b_qmark_eol_ind_sq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ?\n"
+            + "             ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q5_qmark_dq_ref_bracket",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + '            &a: ${{ contains("a\n'
+            + '            ? ", "b") || github.event\n'
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q6_qmark_pipe_same_col",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('a\n"
+            + "          ? |\n"
+            + "          ', 'b') || github.event\n"
+            + "          .pull_request.head.sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q6c_qmark_pipe_indented",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? |\n"
+            + "             ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q6d_qmark_gt_indented",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? >\n"
+            + "             ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q7_qmark_bracket_sq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? [', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q7b_qmark_bracket_balanced",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? ['x']', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q7c_qmark_bracket_eol",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ 'a\n"
+            + "            ? ['x']\n"
+            + "            ' || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q7d_qmark_mismatched_brace",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ 'a\n"
+            + "            ? [x\n"
+            + "            }\n"
+            + "            ' || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q8_qmark_brace_sq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? {', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q9_qmark_valid_sq_then_sq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ 'a\n"
+            + "            ? ' == '\n"
+            + "            '\n"
+            + "            || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q9_TRIPLE",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ 'a\n"
+            + "            ? ' == '\n"
+            + "            ? ' || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q9_MORE_INDENT",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ 'a\n"
+            + "            ? ' == '\n"
+            + "              ' || github.event\n"
+            + "              ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q_BETWEEN_INDENT",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ 'a\n"
+            + "            ? ' == '\n"
+            + "           ' || github.event\n"
+            + "           ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Q10_qmark_valid_dq_then_dq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + '            &a: ${{ "a\n'
+            + '            ? " == "\n'
+            + '            "\n'
+            + "            || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q11_qmark_amp_sq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? &x ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q12_qmark_bang_sq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? !x ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q13_qmark_dash_sq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? - ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q14_qmark_tab_cont",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ 'a\n"
+            + "            ? ' == '\n"
+            + "          \t' || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q19b_nl_qmark_pipe_dedent",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ?\n"
+            + "             |\n"
+            + "              ', 'b') || github.event\n"
+            + "             ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q22_inline_qmark_dash_between",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? - x', 'b') || github.event\n"
+            + "             ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q23_nl_qmark_dash_sq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ?\n"
+            + "            - ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Q24_nested_qmark_sq",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? ? ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        # YAML 1.1 explicit '?' mapping keys (MUST all remain decoded & detected)
+        (
+            "V11_3_qmark_dq",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? "pull_\\x72equest_target"\n  : 1\n',
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "V11_3_qmark_sq",
+            base_clean,
+            "name: CI\nrun:\n  &a: hello\n  ? 'pull_request_target'\n  : 1\n",
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_flow_seq",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? ["pull_\\x72equest_target"]\n  : 1\n',
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "V11_3_qmark_flow_map",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? {"pull_\\x72equest_target": 1}\n  : 2\n',
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_plain_val",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? foo\n  : "pull_\\x72equest_target"\n',
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "V11_3_qmark_nl_dq",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ?\n    "pull_\\x72equest_target"\n  : 1\n',
+            {2, 3, 4, 5, 6},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "V11_3_qmark_pipe_hash",
+            base_clean,
+            "name: CI\nrun:\n  &a: hello\n  ? |\n    # pull_request_target\n  : 1\n",
+            {2, 3, 4, 5, 6},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "V11_3_qmark_gt",
+            base_clean,
+            "name: CI\nrun:\n  &a: hello\n  ? >\n    pull_request_target\n  : 1\n",
+            {2, 3, 4, 5, 6},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_amp_dq",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? &b "pull_\\x72equest_target"\n  : 1\n',
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_tag_dq",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? !!str "pull_\\x72equest_target"\n  : 1\n',
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_ml_dq",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? "pull_\\x72equest_\\\n    target"\n  : 1\n',
+            {2, 3, 4, 5, 6},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_no_colon_dq",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? "pull_\\x72equest_target"\n',
+            {2, 3, 4},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_inline_dash",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? - "pull_\\x72equest_target"\n  : 1\n',
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_nl_dash",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ?\n  - "pull_\\x72equest_target"\n  : 1\n',
+            {2, 3, 4, 5, 6},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_nested_q",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ?\n    ? "pull_\\x72equest_target"\n    : 1\n  : 2\n',
+            {2, 3, 4, 5, 6, 7},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_inline_q",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? ? "pull_\\x72equest_target"\n    : 1\n  : 2\n',
+            {2, 3, 4, 5, 6},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_cmt_fp",
+            base_clean,
+            "name: CI\non: push\nrun:\n  &a: hello\n  ? foo # pull_request_target\n  : 1\n",
+            None,
+            0,
+            set(),
+            True,
+        ),
+    ]
+
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, _base_wf, wf, allowed, _exp_rc, exp_rules, _run_live in cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+
+        # Strictly O(N) anti-DoS probes on '?' and '-' sibling continuations (< 0.1s direct)
+        for dos_name, dos_payload in (
+            ("qmark_a_4k", "run:\n  &a: x\n" + "  ? a\n" * 4_000),
+            ("qmark_a_fail_4k", "run:\n  &a: x\n" + "  ? a\n" * 4_000 + "  not_a_key\n"),
+            ("qmark_unclosed_dq_4k", "run:\n  &a: x\n" + '  ? "abc\n' * 4_000),
+            ("qmark_unclosed_bracket_4k", "run:\n  &a: x\n" + "  ? [\n" * 4_000),
+            ("qmark_pipe_4k", "run:\n  &a: x\n" + "  ? |\n    line\n" * 2_000 + "  not_a_key\n"),
+            ("dash_cont_8k", "run:\n  &a: x\n" + "  - item\n" * 8_000),
+        ):
+            t0 = time.perf_counter()
+            dn, dl = guard_mod._normalize_yaml_workflow(dos_payload)
+            dt = time.perf_counter() - t0
+            assert len(dn) == len(dl), f"{mode_name}/{dos_name}: len mismatch"
+            assert dt < 0.25, f"{mode_name}/{dos_name}: took {dt:.4f}s (budget < 0.25s)"
+
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification across representative Round 6l cases
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    for name, base_wf, pr_wf, _allowed, exp_rc, exp_rules, run_live in cases:
+        if not run_live:
+            continue
+        repo = tmp_path / f"repo_t5_r6l_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings = json.loads(proc.stdout).get("findings", [])
+        got_rules = {f["rule_id"] for f in findings}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
