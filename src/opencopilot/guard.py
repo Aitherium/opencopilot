@@ -858,8 +858,8 @@ def _normalize_yaml_workflow_stdlib_core(
             i += 1
             continue
 
-        # Comment in EXPECT_TOKEN
-        if ch == "#":
+        # Comment in EXPECT_TOKEN (YAML 1.1/1.2 [77]: '#' requires preceding whitespace or SOL)
+        if ch == "#" and (i == line_start or text[i - 1] in (" ", "\t")):
             if stop_at_dedent is not None and flow_depth == 0 and block_stop_pos is None:
                 saw_comment_block = True
             m = eol_search(text, i + 1)
@@ -1310,6 +1310,37 @@ def _normalize_yaml_workflow_stdlib_core(
                     no_close_until[ch] = scanned_to
             if close_pos is not None:
                 tok_start_lf = lf_line
+                if stop_at_dedent is not None and block_stop_pos is None:
+                    q_pos = i + 1
+                    q_lf = tok_start_lf
+                    while q_pos < close_pos:
+                        m_q = eol_search(text, q_pos, close_pos)
+                        if m_q is None:
+                            break
+                        q_lb = m_q.start()
+                        if text[q_lb] == "\n":
+                            q_ls = q_lb + 1
+                            q_lf += 1
+                        else:
+                            q_ls, q_lf = _advance_yaml_linebreak(text, q_lb, q_lf, close_pos)
+                        q_sp = q_ls
+                        while q_sp < close_pos and text[q_sp] == " ":
+                            q_sp += 1
+                        q_sp_ind = q_sp - q_ls
+                        q_ws = q_sp
+                        while q_ws < close_pos and text[q_ws] in (" ", "\t"):
+                            q_ws += 1
+                        q_htab = q_ws > q_sp
+                        if (
+                            q_ws <= close_pos
+                            and text[q_ws] not in _YAML_LINE_BREAKS
+                            and text[q_ws] != "#"
+                            and (q_sp_ind < stop_at_dedent or (q_sp_ind == stop_at_dedent and not q_htab))
+                        ):
+                            block_stop_pos = q_ls
+                            block_stop_lf = q_lf
+                            break
+                        q_pos = q_ws
                 if close_pos > i + 1:
                     if out_chars:
                         append_ch(_YAML_TOKEN_SEP)
@@ -1335,6 +1366,8 @@ def _normalize_yaml_workflow_stdlib_core(
                     block_val_on_line = False
                 prev_was_json_like = True
                 at_doc_start = False
+                if stop_at_dedent is not None and flow_depth == 0 and block_stop_pos is not None:
+                    break
                 continue
 
             # Malformed unclosed quote: recover on the current line ONLY (stop before EOL,

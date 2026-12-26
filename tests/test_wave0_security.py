@@ -6124,3 +6124,470 @@ def test_guard_t5_r6m_dual_sound_qmark_non_recursive_parity_poison_and_dos(
         got_rules = {f["rule_id"] for f in findings}
         assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
         assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
+def test_guard_t5_r6n_expect_token_hash_ws_and_inner_quoted_dedent_dual_mode_live_git_and_dos(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 6n: T5-R6m-01 (EXPECT_TOKEN '#' ws/SOL guard) & T5-R6m-02 (inner quoted dedent stop_at_dedent)."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+    base_xjob_clean = (
+        "name: Base\n"
+        "on: push\n"
+        "jobs:\n"
+        "  a:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_xjob_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  a:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+
+    cases: list[tuple[str, str, str, set[int] | None, int, set[str], bool]] = [
+        # T5-R6m-01 (reviewer_44 5 cases + reviewer_43 4 cases): non-ws '#' after ']'/'}'/'>' in EXPECT_TOKEN
+        (
+            "R6m_01_bracket_hash_ref",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? [x]#foo\n"
+            + "            ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6m_01_brace_hash_ref",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? {x}#foo\n"
+            + "            ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6m_01_vtag_hash_ref",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? !<x>#foo\n"
+            + "            ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6m_01_bracket_hash_run",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('a\n"
+            + "          ? [x]#foo\n"
+            + "          ', 'b') || github.event\n"
+            + "          .pull_request.head.sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6m_01_bracket_hash_eol",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? [x]#\n"
+            + "            ', 'b') || github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6M_01a_br_hash_ref",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? [x]#y\n"
+            + "              ', 'b') || github.event\n"
+            + "              ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6M_01b_brace_hash_run",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('a\n"
+            + "          ? {x}#y\n"
+            + "            ', 'b') || github.event\n"
+            + "            .pull_request.head.sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6M_01c_verbatim_tag_hash_ref",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ contains('a\n"
+            + "            ? !<tag>#y\n"
+            + "              ', 'b') || github.event\n"
+            + "              ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6M_01d_empty_br_hash_run",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('a\n"
+            + "          ? []#y\n"
+            + "            ', 'b') || github.event\n"
+            + "            .pull_request.head.sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        # T5-R6m-02 (reviewer_44 8 cases): inner-pass quoted dedent crossing & qmark_dual_until poison
+        (
+            "R6m_02_dq_bash_inline_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + '          ? "open\n'
+            + "      - run: |\n"
+            + '          echo "\n'
+            + "          :\n"
+            + '          echo "a # ${{ github.event.pull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6m_02_sq_bash_inline_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + "          ? 'open\n"
+            + "      - run: |\n"
+            + "          echo '\n"
+            + "          :\n"
+            + '          echo "a # ${{ github.event.pull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6m_02_flow_dq_inline_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + '          ? ["open\n'
+            + "      - run: |\n"
+            + '          echo "]\n'
+            + "          :\n"
+            + '          echo "a # ${{ github.event.pull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6m_02_dq_nocolon_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + '          ? "open\n'
+            + "      - run: |\n"
+            + '          echo "\n'
+            + '          echo "a # ${{ github.event.pull_request.head.sha }}"\n'
+            + "          echo end\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6m_02_dq_checkout_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + '          ? "open\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref: |\n"
+            + '            x"\n'
+            + "            :\n"
+            + "            # ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6m_02_colon_then_dq_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + "          ? k\n"
+            + "          : 1\n"
+            + '          ? "open\n'
+            + "      - run: |\n"
+            + '          echo "\n'
+            + '          echo "a # ${{ github.event.pull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6m_02_dq_poison_v11_colon",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? "open\n'
+            + '  b:\n      run:\n        &b: world\n        ? |\n          # "\n'
+            + "          # pull_request_target\n        : 1\n",
+            {8, 9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "R6m_02_dq_poison_v11_nocolon",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? "open\n'
+            + '  b:\n      run:\n        &b: world\n        ? |\n          # "\n'
+            + "          # pull_request_target\n",
+            {8, 9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        # T5-R6m-02 (reviewer_43 3 cross-job blinding cases with \x72 / \x70 / '' escapes)
+        (
+            "R6M_02a_xjob_dq_blind_ci001",
+            base_xjob_clean,
+            base_xjob_clean
+            + "    name:\n"
+            + "      &a: hi\n"
+            + '      ? "unclosed\n'
+            + "  b:\n"
+            + "    runs-on: ubuntu-latest\n"
+            + "    steps:\n"
+            + '      - run: "\n'
+            + '          pull_\\x72equest_target"\n'
+            + "      - run: echo ok\n",
+            {8, 9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "R6M_02b_xjob_dq_blind_ci005_pwn",
+            base_xjob_prt,
+            base_xjob_prt
+            + "    name:\n"
+            + "      &a: hi\n"
+            + '      ? "unclosed\n'
+            + "  b:\n"
+            + "    runs-on: ubuntu-latest\n"
+            + "    steps:\n"
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            + "      - run: echo ok\n",
+            {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6M_02c_xjob_sq_blind_ci005_pwn",
+            base_xjob_prt,
+            base_xjob_prt
+            + "    name:\n"
+            + "      &a: hi\n"
+            + "      ? 'unclosed\n"
+            + "  b:\n"
+            + "    runs-on: ubuntu-latest\n"
+            + "    steps:\n"
+            + "      - run: '\n"
+            + "          echo ${{ github.event[''pull_request''][''head''].sha }}'\n"
+            + "      - run: echo ok\n",
+            {9, 10, 11, 12, 13, 14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        # Controls: col-0 quoted scalar with colon, col-0 '#' inside quoted scalar, zero-FP ws '#' comment
+        (
+            "DQ_col0_then_colon_ctrl",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n      ? "foo\nbar"\n'
+            + '      : "pull_\\x72equest_target"\n',
+            {5, 6, 7, 8, 9},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "DQ_col0_hash_multiline_ctrl",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n      ? "foo\n#bar\n      "\n'
+            + '      : "\n        pull_\\x72equest_target"\n',
+            {5, 6, 7, 8, 9, 10, 11},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "R6n_ws_hash_comment_fp_ctrl",
+            base_clean,
+            "name: CI\non: push\nrun:\n  &a: hello\n  ? [x] # pull_request_target\n  : 1\n",
+            None,
+            0,
+            set(),
+            True,
+        ),
+    ]
+
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, _base_wf, wf, allowed, _exp_rc, exp_rules, _run_live in cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            found = guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)
+            got = {f.rule_id for f in found}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+
+        # Strictly O(N) anti-DoS probes for cross-step / cross-job inner-pass quotes (< 0.25s direct)
+        for dos_name, dos_payload in (
+            (
+                "cross_step_dq_close_2k",
+                "jobs:\n  b:\n    steps:\n"
+                + "".join(
+                    '      - run:\n          &a: x\n          ? "open\n      - run: |\n          echo "\n'
+                    for _ in range(2_000)
+                ),
+            ),
+            (
+                "xjob_dq_unclosed",
+                "jobs:\n"
+                + "".join(f'  j{k}:\n    name:\n      &a: x\n      ? "unclosed\n' for k in range(2_000)),
+            ),
+            (
+                "xjob_dq_to_eof_quote",
+                "jobs:\n"
+                + "".join(f'  j{k}:\n    name:\n      &a: x\n      ? "unclosed\n' for k in range(2_000))
+                + '  z:\n    run: "\n',
+            ),
+        ):
+            t0 = time.perf_counter()
+            dn, dl = guard_mod._normalize_yaml_workflow(dos_payload)
+            dt = time.perf_counter() - t0
+            assert len(dn) == len(dl), f"{mode_name}/{dos_name}: len mismatch"
+            assert dt < 0.25, f"{mode_name}/{dos_name}: took {dt:.4f}s (budget < 0.25s)"
+
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification across representative Round 6n cases
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    for name, base_wf, pr_wf, _allowed, exp_rc, exp_rules, run_live in cases:
+        if not run_live:
+            continue
+        repo = tmp_path / f"repo_t5_r6n_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings = json.loads(proc.stdout).get("findings", [])
+        got_rules = {f["rule_id"] for f in findings}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
