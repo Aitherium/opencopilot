@@ -518,12 +518,72 @@ def _decode_yaml_escapes_stateless(
     return "".join(out_chars), out_lines, lf_line
 
 
-def _find_bounded_quote_close(text: str, open_pos: int, key_indent: int) -> tuple[int | None, int]:
+def _is_valid_quote_closer(text: str, pos: int, n: int) -> bool:
+    """Return True if a quote at ``pos`` is followed by a valid YAML post-quote delimiter."""
+    after = pos + 1
+    if after == n:
+        return True
+    ch = text[after]
+    if ch not in _YAML_QUOTE_CLOSER_AFTER:
+        return False
+    if ch in (" ", "\t"):
+        k = after + 1
+        while k < n and text[k] in (" ", "\t"):
+            k += 1
+        return k == n or text[k] in _YAML_LINE_BREAKS or text[k] in ("#", ",", "]", "}", ":")
+    return True
+
+
+def _quote_continuation_aborts(
+    text: str,
+    n: int,
+    line_start: int,
+    content_pos: int,
+    saw_tab: bool,
+    key_indent: int,
+    allow_entry_continuation: bool,
+) -> bool:
+    """Return True if a continuation line at ``content_pos`` must abort quote lookahead."""
+    if content_pos >= n or text[content_pos] in _YAML_LINE_BREAKS:
+        return False
+    indent = content_pos - line_start
+    if (
+        indent == 0
+        and text[content_pos : content_pos + 3] in ("---", "...")
+        and (
+            content_pos + 3 == n
+            or text[content_pos + 3] in (" ", "\t")
+            or text[content_pos + 3] in _YAML_LINE_BREAKS
+        )
+    ):
+        return True
+    if (
+        not allow_entry_continuation
+        and not saw_tab
+        and indent <= key_indent
+        and text[content_pos] != "#"
+    ):
+        line_end_j = content_pos
+        while line_end_j < n and text[line_end_j] not in _YAML_LINE_BREAKS:
+            line_end_j += 1
+        if _line_starts_new_entry(text, content_pos, line_end_j):
+            return True
+    return False
+
+
+def _find_bounded_quote_close(
+    text: str,
+    open_pos: int,
+    key_indent: int,
+    *,
+    allow_entry_continuation: bool = False,
+) -> tuple[int | None, int]:
     """Locate a valid matching closing quote without leaking state across unrelated lines.
 
-    Enforces ``indent > key_indent`` and document-marker boundaries on every
-    line break (including ``\\``-escaped continuations) and returns
-    ``(close_pos_or_None, scanned_to)`` for ``O(N)`` caller memoization.
+    Enforces unconditional column-0 ``---``/``...`` document-marker boundaries,
+    strict YAML post-quote delimiter validation, and (outside explicit
+    scalar-value positions) new-entry boundaries at ``indent <= key_indent``.
+    Returns ``(close_pos_or_None, scanned_to)`` for ``O(N)`` caller memoization.
     """
     n = len(text)
     q = text[open_pos]
@@ -542,19 +602,15 @@ def _find_bounded_quote_close(text: str, open_pos: int, key_indent: int) -> tupl
                         if text[j] == "\t":
                             saw_tab = True
                         j += 1
-                    indent = j - line_start
-                    if j < n and text[j] not in _YAML_LINE_BREAKS and not saw_tab:
-                        if indent <= key_indent:
-                            return None, line_start
-                        if indent == 0 and text[j : j + 3] in ("---", "...") and (
-                            j + 3 == n or text[j + 3] in (" ", "\t") or text[j + 3] in _YAML_LINE_BREAKS
-                        ):
-                            return None, line_start
+                    if _quote_continuation_aborts(
+                        text, n, line_start, j, saw_tab, key_indent, allow_entry_continuation
+                    ):
+                        return None, line_start
                     continue
                 j += 2
                 continue
             if ch == '"':
-                if j + 1 == n or text[j + 1] in _YAML_QUOTE_CLOSER_AFTER:
+                if _is_valid_quote_closer(text, j, n):
                     return j, j + 1
                 return None, j
         else:
@@ -562,7 +618,7 @@ def _find_bounded_quote_close(text: str, open_pos: int, key_indent: int) -> tupl
                 if j + 1 < n and text[j + 1] == "'":
                     j += 2
                     continue
-                if j + 1 == n or text[j + 1] in _YAML_QUOTE_CLOSER_AFTER:
+                if _is_valid_quote_closer(text, j, n):
                     return j, j + 1
                 return None, j
         if ch in _YAML_LINE_BREAKS:
@@ -573,14 +629,10 @@ def _find_bounded_quote_close(text: str, open_pos: int, key_indent: int) -> tupl
                 if text[j] == "\t":
                     saw_tab = True
                 j += 1
-            indent = j - line_start
-            if j < n and text[j] not in _YAML_LINE_BREAKS and not saw_tab:
-                if indent <= key_indent:
-                    return None, line_start
-                if indent == 0 and text[j : j + 3] in ("---", "...") and (
-                    j + 3 == n or text[j + 3] in (" ", "\t") or text[j + 3] in _YAML_LINE_BREAKS
-                ):
-                    return None, line_start
+            if _quote_continuation_aborts(
+                text, n, line_start, j, saw_tab, key_indent, allow_entry_continuation
+            ):
+                return None, line_start
             continue
         j += 1
     return None, n
@@ -629,6 +681,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
     block_parent_indent = -1
     block_content_indent: int | None = None
     pending_parent_indent: int | None = None
+    prev_line_ended_flow_sep = False
     last_key_indent = -1
     after_bs_cont = False
     no_close_until: dict[str, int] = {'"': -1, "'": -1}
@@ -674,6 +727,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 block_parent_indent = -1
                 block_content_indent = None
                 pending_parent_indent = None
+                prev_line_ended_flow_sep = False
                 continue
             cur_start = i
             k = j
@@ -704,7 +758,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                                 block_parent_indent = -1
                                 block_content_indent = None
                                 pending_parent_indent = None
-                                i, lf_line = ws_end, next_lf
+                                prev_line_ended_flow_sep = False
+                                i, lf_line = next_i, next_lf
                                 after_bs_cont = True
                                 break
                             cur_start = ws_end
@@ -732,9 +787,12 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
         while p < line_end and text[p] == " ":
             p += 1
         line_indent = p - i
+        if is_bs_cont:
+            while p < line_end and text[p] in (" ", "\t"):
+                p += 1
 
         if p == line_end:
-            if line_indent:
+            if line_indent and not is_bs_cont:
                 out_chars.append(text[i:p])
                 out_lines.extend([lf_line] * line_indent)
             if line_end < n:
@@ -758,7 +816,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             out_chars.append("\x01")
             out_lines.append(lf_line)
 
-        if line_indent:
+        if line_indent and not is_bs_cont:
             out_chars.append(text[i:p])
             out_lines.extend([lf_line] * line_indent)
 
@@ -775,6 +833,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
         line_has_token = False
         line_seen_map_colon = False
         line_ended_with_container = False
+        line_ended_with_flow_sep = False
         prev_ch = " " if line_indent > 0 else "\n"
         entered_block = False
 
@@ -785,6 +844,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             and (cur + 3 == line_end or text[cur + 3] in (" ", "\t"))
         ):
             pending_parent_indent = None
+            prev_line_ended_flow_sep = False
             last_key_indent = -1
             if out_chars:
                 out_chars.append("\x01")
@@ -811,7 +871,22 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 cur = k
                 prev_was_json_like = False
                 continue
-            if ch in ("|", ">") and at_scalar_start and not saw_flow_opener:
+            if (
+                ch in ("|", ">")
+                and at_scalar_start
+                and not saw_flow_opener
+                and (
+                    line_seen_map_colon
+                    or seq_dash_indent is not None
+                    or line_ended_with_container
+                    or (
+                        not line_has_token
+                        and pending_parent_indent is not None
+                        and line_indent > pending_parent_indent
+                    )
+                    or (not out_chars and line_indent == 0)
+                )
+            ):
                 hdr = _parse_yaml_block_header(text, cur)
                 if hdr is not None:
                     explicit_indent, emit_end, hdr_line_end = hdr
@@ -826,6 +901,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                         block_parent_indent + explicit_indent if explicit_indent is not None else None
                     )
                     pending_parent_indent = None
+                    prev_line_ended_flow_sep = False
                     if hdr_line_end < n:
                         out_chars.append("\n")
                         out_lines.append(lf_line)
@@ -840,12 +916,32 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     if first_after_dash_col is None:
                         first_after_dash_col = cur - line_start
                     after_seq_dash = False
-                q_parent_indent = (
-                    seq_dash_indent if (seq_dash_indent is not None and not line_seen_map_colon) else entry_indent
+                is_pending_next_line = (
+                    not line_has_token
+                    and pending_parent_indent is not None
+                    and line_indent > pending_parent_indent
+                )
+                if is_pending_next_line:
+                    q_parent_indent = pending_parent_indent
+                elif seq_dash_indent is not None and not line_seen_map_colon:
+                    q_parent_indent = seq_dash_indent
+                else:
+                    q_parent_indent = entry_indent
+                allow_entry_cont = (
+                    saw_flow_opener
+                    or line_seen_map_colon
+                    or seq_dash_indent is not None
+                    or is_pending_next_line
+                    or (not line_has_token and prev_line_ended_flow_sep)
                 )
                 close_pos: int | None = None
                 if cur >= no_close_until[ch]:
-                    close_pos, scanned_to = _find_bounded_quote_close(text, cur, q_parent_indent)
+                    close_pos, scanned_to = _find_bounded_quote_close(
+                        text,
+                        cur,
+                        q_parent_indent,
+                        allow_entry_continuation=allow_entry_cont,
+                    )
                     if close_pos is None and scanned_to > no_close_until[ch]:
                         no_close_until[ch] = scanned_to
                 if close_pos is not None:
@@ -868,11 +964,13 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     prev_ch = ch
                     line_has_token = True
                     line_ended_with_container = False
+                    line_ended_with_flow_sep = False
                     continue
                 at_scalar_start = False
                 prev_was_json_like = False
                 line_has_token = True
                 line_ended_with_container = False
+                line_ended_with_flow_sep = False
                 prev_ch = ch
                 cur += 1
                 continue
@@ -887,18 +985,21 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 after_seq_dash = False
                 line_has_token = True
                 line_ended_with_container = False
+                line_ended_with_flow_sep = True
                 prev_was_json_like = False
             elif ch in ("]", "}") and saw_flow_opener:
                 at_scalar_start = False
                 prev_was_json_like = True
                 line_has_token = True
                 line_ended_with_container = False
+                line_ended_with_flow_sep = False
             elif ch == "," and (saw_flow_opener or prev_was_json_like):
                 saw_flow_opener = True
                 at_scalar_start = True
                 prev_was_json_like = False
                 line_has_token = True
                 line_ended_with_container = False
+                line_ended_with_flow_sep = True
             elif ch == "-" and not saw_flow_opener and (not line_has_token or after_seq_dash) and next_is_sep:
                 col = cur - line_start
                 seq_dash_indent = col
@@ -907,6 +1008,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 after_seq_dash = True
                 line_has_token = True
                 line_ended_with_container = True
+                line_ended_with_flow_sep = False
                 at_scalar_start = True
                 prev_was_json_like = False
             elif ch == "?" and not saw_flow_opener and (not line_has_token or after_seq_dash) and next_is_sep:
@@ -915,6 +1017,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     after_seq_dash = False
                 line_has_token = True
                 line_ended_with_container = True
+                line_ended_with_flow_sep = False
                 at_scalar_start = True
                 prev_was_json_like = False
             elif ch == ":" and (
@@ -930,6 +1033,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     last_key_indent = entry_indent
                 after_seq_dash = False
                 line_has_token = True
+                line_ended_with_flow_sep = False
                 at_scalar_start = True
                 prev_was_json_like = False
             else:
@@ -938,6 +1042,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     after_seq_dash = False
                 line_has_token = True
                 line_ended_with_container = False
+                line_ended_with_flow_sep = False
                 at_scalar_start = False
                 prev_was_json_like = False
             prev_ch = ch
@@ -960,7 +1065,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 if ws_end < n and text[ws_end] not in _YAML_LINE_BREAKS and text[ws_end] != "#":
                     lf_line = _emit_decoded(seg_start, line_end - 1, lf_line, decode_dq=True, decode_sq=True)
                     pending_parent_indent = None
-                    i, lf_line = ws_end, next_lf
+                    prev_line_ended_flow_sep = False
+                    i, lf_line = next_i, next_lf
                     after_bs_cont = True
                     continue
 
@@ -970,6 +1076,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             pending_parent_indent = entry_indent
         elif line_has_token:
             pending_parent_indent = None
+        if line_has_token:
+            prev_line_ended_flow_sep = line_ended_with_flow_sep
         if line_end < n:
             out_chars.append("\n")
             out_lines.append(lf_line)

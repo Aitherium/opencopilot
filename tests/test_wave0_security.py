@@ -2432,3 +2432,262 @@ def test_t5_r6c_04_shield_rm_segment_end_of_options_linear_and_edge_cases() -> N
     assert any(m["rule_id"] == "OCS-TOOL-001" for m in v_block.matches)
 
 
+def test_t5_r6d_01_02_multiline_quote_hash_false_block_and_bs_cont_indent_dual_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T5-R6d-01 & T5-R6d-02: Multiline quoted #/entry continuations, false in_block guard, and trailing-backslash indent preservation."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_root_flow = (
+        "{\n"
+        '"on": {"pull_request_target": {}},\n'
+        '"jobs": {"b": {"steps": [\n'
+        '{"run": "echo ok"}\n'
+        "]}}\n"
+        "}\n"
+    )
+
+    # T5-R6d-01: Repros 1A (dq/sq), 1B (flow + flow-seq colon), 1C (root col-0 flow), adv_a6_false_block_hash_exit
+    repro_1a_dq = (
+        base_prt
+        + "      - run:\n"
+        + '            "echo\n'
+        + '         # ${{ github.event.pull_request.head.sha }}"\n'
+    )
+    repro_1a_dq_dual = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - run:\n"
+        + '            "echo\n'
+        + '         # ${{ github.event.pull_request.head.sha }}"\n'
+    )
+    repro_1a_sq_dual = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - run:\n"
+        + "            'echo\n"
+        + "         # ${{ github.event.pull_request.head.sha }}'\n"
+    )
+    repro_1b_flow = (
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps: [\n"
+        "      {\n"
+        '        "run": "echo\n'
+        '     # ${{ github.event.pull_request.head.sha }}"\n'
+        "      }\n"
+        "    ]\n"
+    )
+    repro_1b_flow_dual = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - env: [\n"
+        + "          {\n"
+        + '            "run": "echo\n'
+        + '         # ${{ github.event.pull_request.head.sha }}"\n'
+        + "          }\n"
+        + "        ]\n"
+    )
+    repro_1b_flow_seq_colon_dual = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - env: [\n"
+        + '          "echo\n'
+        + "       foo: bar\n"
+        + '       # ${{ github.event.pull_request.head.sha }}"\n'
+        + "        ]\n"
+    )
+    repro_1c_root_flow = (
+        "{\n"
+        '"on": {"pull_request_target": {}},\n'
+        '"jobs": {"b": {"steps": [\n'
+        '{"run": "echo\n'
+        '# ${{ github.event.pull_request.head.sha }}"}\n'
+        "]}}\n"
+        "}\n"
+    )
+    repro_1c_root_flow_colon = (
+        "{\n"
+        '"on": {"pull_request_target": {}},\n'
+        '"jobs": {"b": {"steps": [\n'
+        '{"run": "echo\n'
+        "foo: bar\n"
+        '# ${{ github.event.pull_request.head.sha }}"}\n'
+        "]}}\n"
+        "}\n"
+    )
+    adv_a6_false_block_hash_exit = (
+        "{\n"
+        "  a: hello\n"
+        " |\n"
+        "  ,\n"
+        '  "on": {"pull_request_target": {}},\n'
+        '  "jobs": {"b": {"steps": [\n'
+        '    {"run": "echo\n'
+        ' # ${{ github.event.pull_request.head.sha }}"}\n'
+        "  ]}}\n"
+        "}\n"
+    )
+
+    # T5-R6d-02: Repros 2A & 2B (single & dual) + backslash continuation detection checks
+    repro_2a_block_bs_fp = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      - run: |\n"
+        "          echo foo\\\n"
+        "      - run: |\n"
+        "      # pull_request_target\n"
+    )
+    repro_2a_block_bs_dual_fp = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+        "      - run: |\n"
+        "          echo foo\\\n"
+        "      - run: |\n"
+        "      # pull_request_target\n"
+    )
+    repro_2b_plain_bs_fp = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      - name: foo\\\n"
+        "      - run: |\n"
+        "      # pull_request_target\n"
+    )
+    repro_2b_plain_bs_dual_fp = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+        "      - name: foo\\\n"
+        "      - run: |\n"
+        "      # pull_request_target\n"
+    )
+    bs_cont_dq_prt = 'on:\n  "pull_request_\\\n  target":\n'
+    bs_cont_crlf_dq_prt = 'on:\n  "pull_request_\\\r\n  \ttarget":\n'
+    bs_cont_dq_head = (
+        base_prt
+        + '      - run: "${{ github.event.pull_request.\\\n'
+        + '        head.sha }}"\n'
+    )
+    neg_plain_cont_2l = 'name: hello\n  "world\n# pull_request_target\nmsg: hello\n  foo"\non: push\n'
+    neg_plain_cont_dq_hash = 'name: hello\n  "world\n# pull_request_target\non: " # x"\n'
+
+    dual_cases: list[tuple[str, str, set[int] | None, set[str]]] = [
+        ("1a_dq", repro_1a_dq, {9, 10, 11}, {"OCG-CI-005"}),
+        ("1a_dq_dual", repro_1a_dq_dual, {9, 10, 11, 12}, {"OCG-CI-005"}),
+        ("1a_sq_dual", repro_1a_sq_dual, {9, 10, 11, 12}, {"OCG-CI-005"}),
+        ("1b_flow", repro_1b_flow, None, {"OCG-CI-001", "OCG-CI-005"}),
+        ("1b_flow_dual", repro_1b_flow_dual, {9, 10, 11, 12, 13, 14, 15}, {"OCG-CI-005"}),
+        ("1b_flow_seq_colon_dual", repro_1b_flow_seq_colon_dual, {9, 10, 11, 12, 13, 14}, {"OCG-CI-005"}),
+        ("1c_root_flow", repro_1c_root_flow, {4, 5}, {"OCG-CI-005"}),
+        ("1c_root_flow_colon", repro_1c_root_flow_colon, {4, 5, 6}, {"OCG-CI-005"}),
+        ("adv_a6_false_block", adv_a6_false_block_hash_exit, None, {"OCG-CI-001", "OCG-CI-005"}),
+        ("2a_block_bs_fp", repro_2a_block_bs_fp, None, set()),
+        ("2a_block_bs_dual_fp", repro_2a_block_bs_dual_fp, None, set()),
+        ("2b_plain_bs_fp", repro_2b_plain_bs_fp, None, set()),
+        ("2b_plain_bs_dual_fp", repro_2b_plain_bs_dual_fp, None, set()),
+        ("bs_cont_dq_prt", bs_cont_dq_prt, None, {"OCG-CI-001"}),
+        ("bs_cont_crlf_dq_prt", bs_cont_crlf_dq_prt, None, {"OCG-CI-001"}),
+        ("bs_cont_dq_head", bs_cont_dq_head, {9, 10}, {"OCG-CI-005"}),
+        ("neg_plain_cont_2l", neg_plain_cont_2l, None, set()),
+        ("neg_plain_cont_dq_hash", neg_plain_cont_dq_hash, None, set()),
+    ]
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, wf, allowed, exp_rules in dual_cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+
+        # Anti-DoS O(N) check on 25k-line unclosed quote comment payload
+        dos_wf = 'a: "unclosed\n' + "  # comment\n" * 25000
+        t0 = time.perf_counter()
+        dos_norm, dos_lines = guard_mod._normalize_yaml_workflow(dos_wf)
+        dt_dos = time.perf_counter() - t0
+        assert len(dos_norm) == len(dos_lines) and dt_dos < 0.5, f"{mode_name} dos_25k: {dt_dos:.4f}s"
+
+    # Layer 2 unclosed-quote comment safety negative controls (stdlib_only)
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", lambda: None)
+    for neg_name, neg_wf in (
+        ("unclosed_dq_ok", 'name: "unclosed\n# pull_request_target\nmsg: "ok"\n'),
+        ("unclosed_dq_sp_ok", 'name: "unclosed\n# pull_request_target\nmsg: " ok"\n'),
+        ("unclosed_dq_empty", 'name: "unclosed\n# pull_request_target\nmsg: ""\n'),
+        ("unclosed_sq_ok", "name: 'unclosed\n# pull_request_target\nmsg: 'ok'\n"),
+        ("unclosed_eof", 'name: "unclosed\n# pull_request_target\non: push\n'),
+    ):
+        got_neg = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", neg_wf, None)}
+        assert got_neg == set(), f"stdlib/{neg_name}: unexpected {got_neg}"
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD regression suite
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    live_cases: list[tuple[str, str, str, int, set[str]]] = [
+        ("1a_dq_dual", base_prt, repro_1a_dq_dual, 1, {"OCG-CI-005"}),
+        ("1a_sq_dual", base_prt, repro_1a_sq_dual, 1, {"OCG-CI-005"}),
+        ("1b_flow_dual", base_prt, repro_1b_flow_dual, 1, {"OCG-CI-005"}),
+        ("1c_root_flow", base_root_flow, repro_1c_root_flow, 1, {"OCG-CI-005"}),
+        ("adv_a6_false_block", "name: CI\non: push\n", adv_a6_false_block_hash_exit, 1, {"OCG-CI-001", "OCG-CI-005"}),
+        ("2a_block_bs_fp", "name: CI\non: push\n", repro_2a_block_bs_fp, 0, set()),
+        ("2a_block_bs_dual_fp", "name: CI\non: push\n", repro_2a_block_bs_dual_fp, 0, set()),
+        ("2b_plain_bs_fp", "name: CI\non: push\n", repro_2b_plain_bs_fp, 0, set()),
+        ("2b_plain_bs_dual_fp", "name: CI\non: push\n", repro_2b_plain_bs_dual_fp, 0, set()),
+    ]
+    for name, base_wf, pr_wf, exp_rc, exp_rules in live_cases:
+        repo = tmp_path / f"repo_t5_r6d_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        got_rules = {f["rule_id"] for f in json.loads(proc.stdout).get("findings", [])}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
