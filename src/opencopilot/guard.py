@@ -626,6 +626,128 @@ def _scan_quoted_scalar_end(
     return None, n
 
 
+def _is_yaml11_mapping_sibling_line(text: str, ws: int, line_end: int) -> bool:
+    """Return True if ``text[ws:line_end]`` can start a YAML 1.1 sibling mapping entry.
+
+    Strictly single-line ``O(line_end - ws)`` inspection used only when ``BLOCK_PLAIN``
+    follows a newline/sequence trailing-colon ``&anchor:`` and encounters a line at
+    ``sp_indent == plain_parent_indent``.
+    """
+    p = ws
+    if text[p] in ("-", "?"):
+        return p + 1 == line_end or text[p + 1] in (" ", "\t")
+
+    while p < line_end and text[p] in ("&", "!"):
+        if text[p] == "&":
+            p += 1
+            while p < line_end and text[p] not in (" ", "\t"):
+                if text[p] == ":" and (p + 1 == line_end or text[p + 1] in (" ", "\t")):
+                    return True
+                p += 1
+        else:
+            if p + 1 < line_end and text[p + 1] == "<":
+                p += 2
+                while p < line_end and text[p] != ">":
+                    p += 1
+                if p < line_end and text[p] == ">":
+                    p += 1
+            else:
+                p += 1
+                while p < line_end and text[p] not in (" ", "\t"):
+                    p += 1
+        while p < line_end and text[p] in (" ", "\t"):
+            p += 1
+    if p >= line_end:
+        return False
+
+    nxt_ch = text[p]
+    if nxt_ch == "#":
+        return False
+    if nxt_ch == '"' or nxt_ch == "'":
+        q = p + 1
+        if nxt_ch == '"':
+            while q < line_end:
+                c = text[q]
+                if c == "\\":
+                    q += 2
+                    continue
+                if c == '"':
+                    q += 1
+                    while q < line_end and text[q] in (" ", "\t"):
+                        q += 1
+                    return q < line_end and text[q] == ":" and (
+                        q + 1 == line_end or text[q + 1] in (" ", "\t")
+                    )
+                q += 1
+        else:
+            while q < line_end:
+                if text[q] == "'":
+                    if q + 1 < line_end and text[q + 1] == "'":
+                        q += 2
+                        continue
+                    q += 1
+                    while q < line_end and text[q] in (" ", "\t"):
+                        q += 1
+                    return q < line_end and text[q] == ":" and (
+                        q + 1 == line_end or text[q + 1] in (" ", "\t")
+                    )
+                q += 1
+        return False
+    if nxt_ch == "[" or nxt_ch == "{":
+        depth = 0
+        q = p
+        while q < line_end:
+            c = text[q]
+            if (c == '"' or c == "'") and q > p and text[q - 1] in ("[", "{", ",", ":", "?", " ", "\t"):
+                q += 1
+                if c == '"':
+                    while q < line_end:
+                        qc = text[q]
+                        if qc == "\\":
+                            q += 2
+                            continue
+                        if qc == '"':
+                            q += 1
+                            break
+                        q += 1
+                else:
+                    while q < line_end:
+                        if text[q] == "'":
+                            if q + 1 < line_end and text[q + 1] == "'":
+                                q += 2
+                                continue
+                            q += 1
+                            break
+                        q += 1
+                continue
+            if c == "#" and q > p and text[q - 1] in (" ", "\t"):
+                return False
+            if c == "[" or c == "{":
+                depth += 1
+            elif c == "]" or c == "}":
+                depth -= 1
+                if depth == 0:
+                    q += 1
+                    while q < line_end and text[q] in (" ", "\t"):
+                        q += 1
+                    return q < line_end and text[q] == ":" and (
+                        q + 1 == line_end or text[q + 1] in (" ", "\t")
+                    )
+                if depth < 0:
+                    return False
+            q += 1
+        return False
+    q = p
+    while q < line_end:
+        c = text[q]
+        if c == "#" and q > p and text[q - 1] in (" ", "\t"):
+            return False
+        if c == ":" and (q + 1 == line_end or text[q + 1] in (" ", "\t")):
+            return True
+        q += 1
+    return False
+
+
 def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
     """Spec-faithful, strictly O(N), zero-dependency YAML 1.2 lexical scanner.
 
@@ -657,6 +779,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
     flow_depth = 0
     flow_in_value: list[bool] = []
     pending_parent_indent: int | None = None
+    pending_amp_colon_parent: int | None = None
+    amp_colon_parent_indent: int | None = None
     line_key_col: int | None = None
     block_val_on_line = False
     prev_was_json_like = False
@@ -696,6 +820,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if flow_depth == 0:
                 line_key_col = None
                 block_val_on_line = False
+                pending_amp_colon_parent = None
             continue
         if ch in _YAML_LINE_BREAKS:
             i, lf_line = _advance_yaml_linebreak(text, i, lf_line)
@@ -704,6 +829,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if flow_depth == 0:
                 line_key_col = None
                 block_val_on_line = False
+                pending_amp_colon_parent = None
             continue
 
         # Horizontal whitespace in EXPECT_TOKEN
@@ -725,6 +851,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             flow_depth = 0
             flow_in_value.clear()
             pending_parent_indent = None
+            pending_amp_colon_parent = None
+            amp_colon_parent_indent = None
             line_key_col = None
             block_val_on_line = False
             prev_was_json_like = False
@@ -752,12 +880,25 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
         ):
             pending_parent_indent = None
 
+        if (
+            flow_depth == 0
+            and line_key_col is None
+            and amp_colon_parent_indent is not None
+            and not (
+                col > amp_colon_parent_indent
+                or (line_sp_indent == amp_colon_parent_indent and line_has_tab)
+            )
+        ):
+            amp_colon_parent_indent = None
+
         # Flow collection openers
         if ch == "[" or ch == "{":
             if flow_depth == 0 and line_key_col is None:
                 line_key_col = col
             flow_depth += 1
             flow_in_value.append(False)
+            pending_amp_colon_parent = None
+            amp_colon_parent_indent = None
             block_val_on_line = False
             prev_was_json_like = False
             at_doc_start = False
@@ -773,6 +914,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             at_doc_start = False
             if flow_depth == 0:
                 pending_parent_indent = None
+                pending_amp_colon_parent = None
+                amp_colon_parent_indent = None
                 block_val_on_line = False
             i += 1
             continue
@@ -791,6 +934,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             i + 1 == n or text[i + 1] in (" ", "\t") or text[i + 1] in _YAML_LINE_BREAKS
         ):
             pending_parent_indent = col
+            pending_amp_colon_parent = None
+            amp_colon_parent_indent = None
             line_key_col = None
             block_val_on_line = False
             prev_was_json_like = False
@@ -807,6 +952,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
         ):
             if flow_depth == 0:
                 pending_parent_indent = col
+                pending_amp_colon_parent = None
+                amp_colon_parent_indent = None
                 line_key_col = None
                 block_val_on_line = False
             elif flow_in_value:
@@ -826,6 +973,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
         ):
             if flow_depth == 0:
                 pending_parent_indent = line_key_col if line_key_col is not None else col
+                amp_colon_parent_indent = pending_amp_colon_parent
+                pending_amp_colon_parent = None
                 line_key_col = None
                 block_val_on_line = True
             elif flow_in_value:
@@ -837,8 +986,10 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
         # Node properties: &anchor, *alias, !tag / !<verbatim>
         if ch == "&":
-            if flow_depth == 0 and line_key_col is None and not block_val_on_line:
-                line_key_col = col
+            if flow_depth == 0:
+                amp_colon_parent_indent = None
+                if line_key_col is None and not block_val_on_line:
+                    line_key_col = col
             k = i + 1
             first_colon = -1
             in_flow_val = bool(flow_in_value and flow_in_value[-1])
@@ -896,6 +1047,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                                     k += 1
                                     continue
                                 blk_amp_non_block_until = max(blk_amp_non_block_until, b_pos)
+                            if pending_parent_indent is not None:
+                                pending_amp_colon_parent = pending_parent_indent
                             break
                     elif (
                         (not in_flow_val and k < amp_non_quote_until)
@@ -974,6 +1127,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 k += 1
             if flow_depth == 0:
                 pending_parent_indent = None
+                pending_amp_colon_parent = None
+                amp_colon_parent_indent = None
                 block_val_on_line = False
             prev_was_json_like = flow_depth > 0
             at_doc_start = False
@@ -1080,6 +1235,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                         break
 
                 pending_parent_indent = None
+                pending_amp_colon_parent = None
+                amp_colon_parent_indent = None
                 line_key_col = None
                 block_val_on_line = False
                 prev_was_json_like = False
@@ -1118,6 +1275,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 i = close_pos + 1
                 if flow_depth == 0:
                     pending_parent_indent = None
+                    pending_amp_colon_parent = None
+                    amp_colon_parent_indent = None
                     block_val_on_line = False
                 prev_was_json_like = True
                 at_doc_start = False
@@ -1157,6 +1316,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             i = k
             if flow_depth == 0:
                 pending_parent_indent = None
+                pending_amp_colon_parent = None
+                amp_colon_parent_indent = None
                 block_val_on_line = False
             prev_was_json_like = False
             at_doc_start = False
@@ -1353,6 +1514,22 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     i = ws
                     continued = True
                     break
+                if amp_colon_parent_indent is not None and (
+                    sp_indent > amp_colon_parent_indent
+                    or (amp_colon_parent_indent >= 0 and sp_indent == amp_colon_parent_indent and has_tab)
+                ):
+                    is_v11_sibling = False
+                    if sp_indent == plain_parent_indent:
+                        m_eol = eol_search(text, ws)
+                        line_end = n if m_eol is None else m_eol.start()
+                        is_v11_sibling = _is_yaml11_mapping_sibling_line(text, ws, line_end)
+                    if not is_v11_sibling:
+                        append_ch("\n")
+                        out_lines.append(break_lf)
+                        line_key_col = None
+                        i = ws
+                        continued = True
+                        break
                 # Dedented: terminate BLOCK_PLAIN and leave i at line_start for EXPECT_TOKEN
                 at_line_indent = True
                 break
@@ -1362,6 +1539,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
         block_val_on_line = False
         prev_was_json_like = False
         at_doc_start = False
+        amp_colon_parent_indent = None
         if not terminated_by_colon:
             pending_parent_indent = None
             line_key_col = None

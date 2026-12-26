@@ -4473,3 +4473,432 @@ def test_guard_t5_r6j_trailing_colon_anchor_block_and_flow_dual_mode_and_live_gi
         assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
         assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
 
+
+def test_guard_t5_r6k_newline_seq_trailing_colon_anchor_multiline_plain_dual_mode_and_live_git(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 6k (T5-R6j-01): Layer 2 newline/sequence '&a:' multiline BLOCK_PLAIN parity, YAML 1.1 sibling guard, O(N) anti-DoS, and live-git --diff."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+    has_csafe = orig_loader() is not None
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+
+    cases: list[tuple[str, str, str, set[int] | None, int, set[str], bool]] = [
+        # (name, base_wf, pr_wf, allowed_lines, exp_rc, exp_rules, run_live_git)
+        (
+            "ADV1_ref_bracket",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ github.event\n"
+            + "            ['pull_request']['head'].sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K1_nl_amp_colon_plain_ind10",
+            base_prt,
+            base_prt + "      - run:\n          &a: echo ${{ github.event.pull_request\n          .head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K2_nl_amp_colon_plain_ind9",
+            base_prt,
+            base_prt + "      - run:\n          &a: echo ${{ github.event.pull_request\n         .head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K3_checkout_ref_nl_amp_colon_bracket",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ github.event['pull_request']\n"
+            + "            ['head'].sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K3b_checkout_ref_nl_amp_ml_bracket",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ github.event\n"
+            + "            [\n"
+            + "            'pull_request'\n"
+            + "            ]\n"
+            + "            ['head'].sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K4_nl_amp_colon_nl_plain",
+            base_prt,
+            base_prt + "      - run:\n          &a:\n          echo ${{ github.event.pull_request\n          ['head'].sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K4b_nl_amp_colon_nl_plain_ind9",
+            base_prt,
+            base_prt + "      - run:\n          &a:\n         echo ${{ github.event.pull_request\n         .head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K5_nl_amp_colon_tag_plain",
+            base_prt,
+            base_prt + "      - run:\n          &a: !!str echo ${{ github.event.pull_request\n          .head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K6_nl_amp_colon_cmt_nl_plain",
+            base_prt,
+            base_prt + "      - run:\n          &a: # benign\n          echo ${{ github.event.pull_request\n          .head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K7_seq_amp_colon_plain",
+            base_prt,
+            base_prt + "      - &a: echo ${{ github.event.pull_request\n       ['head'].sha }}\n",
+            {9, 10},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K8_explicit_key_nl_amp_colon_plain",
+            base_prt,
+            base_prt + "      - ? run\n        :\n          &a: echo ${{ github.event.pull_request\n          .head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K9_nl_amp_double_colon_plain",
+            base_prt,
+            base_prt + "      - run:\n          &a:: echo ${{ github.event.pull_request\n          .head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K10_run_cmt_nl_amp_colon_plain",
+            base_prt,
+            base_prt + "      - run: # cmt\n          &a: echo ${{ github.event.pull_request\n          .head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K11_nl_tag_then_amp_colon_plain",
+            base_prt,
+            base_prt + "      - run:\n          !!str &a: echo ${{ github.event.pull_request\n          .head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K12_seq_nl_amp_colon_plain",
+            base_prt,
+            base_prt + "      -\n        &a: echo ${{ github.event.pull_request\n        .head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K13_nl_amp_colon_nl_tag_nl_plain",
+            base_prt,
+            base_prt + "      - run:\n          &a:\n          !!str\n          echo ${{ github.event.pull_request\n          .head.sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K14_nl_amp_colon_blank_line_plain",
+            base_prt,
+            base_prt + "      - run:\n          &a: echo ${{ github.event.pull_request\n\n          .head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K15_nl_amp_colon_plain_sq_cont",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ github.event.pull_request[\n"
+            + "            'head'].sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K15b_nl_amp_colon_plain_sq_eol",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ github.event.pull_request[\n"
+            + "            'head'\n"
+            + "            ].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K16_nl_amp_colon_plain_dq_cont",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ github.event.pull_request[\n"
+            + '            "head"].sha }}\n',
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "K16b_nl_amp_colon_plain_dq_eol",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref:\n"
+            + "            &a: ${{ github.event.pull_request[\n"
+            + '            "head"\n'
+            + "            ].sha }}\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K17_nl_amp_colon_bang_cont",
+            base_prt,
+            base_prt + "      - run:\n          &a: echo ${{\n          !github.event.pull_request.head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K18_nl_amp_colon_cmt_colon_cont",
+            base_prt,
+            base_prt + "      - run:\n          &a: echo ${{ github.event.pull_request\n          .head.sha }} # foo: bar\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "K19_nl_amp_colon_tab_cont",
+            base_prt,
+            base_prt + "      - run:\n          &a: echo ${{ github.event.pull_request\n        \t.head.sha }}\n",
+            {9, 10, 11},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "V11_1_sq_key",
+            base_clean,
+            "name: CI\nrun:\n  &a: hello\n  'pull_request_target': 1\n",
+            {2, 3, 4},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "V11_2_plain_key",
+            base_clean,
+            "name: CI\nrun:\n  &a: hello\n  pull_request_target: 1\n",
+            {2, 3, 4},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_3_qmark_key",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ? "pull_\\x72equest_target"\n  : 1\n',
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "V11_4_flow_seq_key",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  ["pull_\\x72equest_target"]: 1\n',
+            {2, 3, 4},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "V11_5_flow_map_key",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  {"pull_\\x72equest_target": 1}: 2\n',
+            {2, 3, 4},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_6_amp_dq_key",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  &b "pull_\\x72equest_target": 1\n',
+            {2, 3, 4},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_7_dq_hash_in_key",
+            base_clean,
+            'name: CI\nrun:\n  &a: hello\n  "pull_\\x72equest_target # notcmt": 1\n',
+            {2, 3, 4},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "V11_8_indented_val_then_dq_key",
+            base_clean,
+            'name: CI\nrun:\n  &a:\n    hello\n  "pull_\\x72equest_target": 1\n',
+            {2, 3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "B_cmt_after_plain",
+            base_clean,
+            "name: CI\non: push\njobs:\n  b:\n    steps:\n      - run:\n          &a: hello\n          # pull_request_target\n",
+            None,
+            0,
+            set(),
+            True,
+        ),
+    ]
+
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, _base_wf, wf, allowed, _exp_rc, exp_rules, _run_live in cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+
+        if mode_name == "hybrid" and has_csafe:
+            assert guard_mod._normalize_yaml_workflow_csafeloader(
+                "name:\n  &a # pull_request_target\n  safe\n  value\non: push\n"
+            ) is not None
+
+        # Strictly O(N) anti-DoS probes for BLOCK_PLAIN amp_colon continuation & sibling scanning
+        for dos_name, dos_payload in (
+            ("plain_cont_8k", "run:\n  &a: x\n" + "  cont\n" * 8_000),
+            ("amp_sibling_4k", "run:\n" + "  &a: x\n  foo: bar\n" * 4_000),
+            ("unclosed_dq_cont_8k", "run:\n  &a: x\n" + '  "abc\n' * 8_000 + '  "\n'),
+            ("unclosed_bracket_cont_8k", "run:\n  &a: x\n" + "  [[[[\n" * 8_000),
+        ):
+            t0 = time.perf_counter()
+            dn, dl = guard_mod._normalize_yaml_workflow(dos_payload)
+            dt = time.perf_counter() - t0
+            assert len(dn) == len(dl), f"{mode_name}/{dos_name}: len mismatch"
+            assert dt < 0.5, f"{mode_name}/{dos_name}: took {dt:.4f}s (budget < 0.5s)"
+
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification across representative Round 6k cases
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    for name, base_wf, pr_wf, _allowed, exp_rc, exp_rules, run_live in cases:
+        if not run_live:
+            continue
+        repo = tmp_path / f"repo_t5_r6k_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings = json.loads(proc.stdout).get("findings", [])
+        got_rules = {f["rule_id"] for f in findings}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
