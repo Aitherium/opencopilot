@@ -1333,12 +1333,29 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
                 event_count += 1
                 if event_count > _YAML_MAX_PARSE_EVENTS:
                     return None
+            prev_tok: Any = None
+            src_len = len(src)
             for tok in yaml_mod.scan(src, Loader=csafe_loader):
                 tok_count += 1
                 if tok_count > _YAML_MAX_PARSE_EVENTS:
                     return None
+                if (
+                    isinstance(prev_tok, yaml_mod.AnchorToken)
+                    and prev_tok.end_mark.index == tok.start_mark.index
+                    and (
+                        isinstance(tok, (yaml_mod.ScalarToken, yaml_mod.KeyToken))
+                        or (
+                            isinstance(tok, yaml_mod.ValueToken)
+                            and tok.end_mark.index < src_len
+                            and src[tok.end_mark.index] not in _YAML_NODE_PROP_STOPS
+                            and src[tok.end_mark.index] not in ('"', "'")
+                        )
+                    )
+                ):
+                    return None
                 if isinstance(tok, yaml_mod.ScalarToken):
                     scalars.append(tok)
+                prev_tok = tok
         except (yaml_mod.YAMLError, RecursionError, MemoryError):
             return None
         return scalars
