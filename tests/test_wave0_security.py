@@ -713,3 +713,239 @@ def test_t5_c6_01d_guard_diff_survives_latin1_non_utf8_file_without_unicode_erro
     assert payload["finding_count"] >= 1
     assert any(f["file"] == "leak.py" and f["rule_id"] == "OCG-SEC-001" for f in payload["findings"])
 
+
+def test_r8_01_guard_diff_catches_typechange_symlink_to_regular_file_under_gitattributes_minus_diff(
+    tmp_path: Path,
+) -> None:
+    """R8-01: Symlink (120000) -> regular file (100644) typechange masked by .gitattributes -diff must be scanned."""
+    import sys
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    repo = tmp_path / "repo_typechange"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+
+    (repo / "README.md").write_text("# baseline\n", encoding="utf-8")
+    (repo / "evil.py").symlink_to("README.md")
+    (repo / "flip_to_link.py").write_text("x = 1\n", encoding="utf-8")
+    outside_secret = tmp_path / "outside_secret.py"
+    outside_secret.write_text(f'AWS_KEY = "{fake_aws}"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init with symlink"], check=True)
+
+    # Replace tracked symlink evil.py with regular file containing secret + eval(),
+    # mask *.py with -diff in .gitattributes, and also replace flip_to_link.py with a
+    # symlink outside the repo to verify regular->symlink typechange stays safely skipped.
+    (repo / ".gitattributes").write_text("*.py -diff\n", encoding="utf-8")
+    (repo / "evil.py").unlink()
+    (repo / "evil.py").write_text(
+        f'AWS_KEY = "{fake_aws}"\neval(user_input)\n',
+        encoding="utf-8",
+    )
+    (repo / "flip_to_link.py").unlink()
+    (repo / "flip_to_link.py").symlink_to(outside_secret)
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "typechange bypass attempt"], check=True)
+
+    diff_map = _git_diff_added_lines(repo, "HEAD~1...HEAD")
+    assert diff_map.get("evil.py") == {1, 2}
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: out={proc.stdout} err={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    by_rule = {(f["file"], f["rule_id"]): f["line"] for f in payload["findings"]}
+    assert by_rule == {
+        ("evil.py", "OCG-SEC-001"): 1,
+        ("evil.py", "OCG-PY-001"): 2,
+    }
+
+
+def test_r8_02a_guard_diff_defeats_non_lf_diff_parser_injection_python_and_workflow(
+    tmp_path: Path,
+) -> None:
+    """R8-02: Zero-prerequisite PR injecting diff headers via \\x0c, \\u2028, \\u2029/\\x85/\\x0b, or bare \\r must be caught."""
+    import sys
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    repo = tmp_path / "repo_diff_injection"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    (repo / "README.md").write_text("# baseline\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    py_payloads: dict[str, bytes] = {
+        "ff_inject.py": (
+            f'# \x0cdiff --git a/x b/x\nAWS_KEY = "{fake_aws}"\neval(user_input)\n'
+        ).encode(),
+        "u2028_inject.py": (
+            f'# \u2028diff --git a/x b/x\nAWS_KEY = "{fake_aws}"\neval(user_input)\n'
+        ).encode(),
+        "cr_inject.py": (
+            f'_ = """\rdiff --git a/x b/x"""\nAWS_KEY = "{fake_aws}"\neval(user_input)\n'
+        ).encode(),
+        "other_sep_inject.py": (
+            f'# \u2029\x85\x0bdiff --git a/x b/x\nAWS_KEY = "{fake_aws}"\neval(user_input)\n'
+        ).encode(),
+    }
+    # Also include a bare-CR comment injection (regex finding must still fire on line 2)
+    (repo / "cr_comment_inject.py").write_bytes(
+        f'# \rdiff --git a/x b/x\nAWS_KEY = "{fake_aws}"\n'.encode()
+    )
+    for name, raw in py_payloads.items():
+        (repo / name).write_bytes(raw)
+
+    wf_dir = repo / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    wf_body = (
+        "name: Pwn\n"
+        "on: pull_request_target\n"
+        "permissions: write-all\n"
+        "jobs:\n"
+        "  run:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ${{ github.event.pull_request.title }}\n"
+    )
+    wf_payloads: dict[str, bytes] = {
+        ".github/workflows/pwn_ff.yml": (f"# \x0cdiff --git a/x b/x\n{wf_body}").encode(),
+        ".github/workflows/pwn_u2028.yml": (f"# \u2028diff --git a/x b/x\n{wf_body}").encode(),
+        ".github/workflows/pwn_cr.yml": (f"# \rdiff --git a/x b/x\n{wf_body}").encode(),
+        ".github/workflows/pwn_inline_cr.yml": (
+            b"# benign comment\r"
+            b"on: pull_request_target\r"
+            b"permissions: write-all\r"
+            b"      - run: echo ${{ github.event.pull_request.title }}\n"
+        ),
+    }
+    for rel, raw in wf_payloads.items():
+        (repo / rel).write_bytes(raw)
+
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "diff parser injection"], check=True)
+
+    diff_map = _git_diff_added_lines(repo, "HEAD~1...HEAD")
+    for name in py_payloads:
+        assert diff_map.get(name) == {1, 2, 3}, f"unexpected diff_map for {name}: {diff_map.get(name)}"
+    assert diff_map.get("cr_comment_inject.py") == {1, 2}
+    for rel in (".github/workflows/pwn_ff.yml", ".github/workflows/pwn_u2028.yml", ".github/workflows/pwn_cr.yml"):
+        assert {3, 4, 9}.issubset(diff_map.get(rel, set())), f"unexpected diff_map for {rel}: {diff_map.get(rel)}"
+    assert diff_map.get(".github/workflows/pwn_inline_cr.yml") == {1}
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: out={proc.stdout} err={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    findings_by_file: dict[str, dict[str, int]] = {}
+    for f in payload["findings"]:
+        findings_by_file.setdefault(f["file"], {})[f["rule_id"]] = f["line"]
+
+    for name in py_payloads:
+        assert findings_by_file.get(name) == {"OCG-SEC-001": 2, "OCG-PY-001": 3}, (
+            f"missing or misnumbered findings for {name}: {findings_by_file.get(name)}"
+        )
+    assert findings_by_file.get("cr_comment_inject.py") == {"OCG-SEC-001": 2}
+    for rel in (".github/workflows/pwn_ff.yml", ".github/workflows/pwn_u2028.yml", ".github/workflows/pwn_cr.yml"):
+        assert findings_by_file.get(rel) == {"OCG-CI-001": 3, "OCG-CI-002": 4, "OCG-CI-003": 9}, (
+            f"missing or misnumbered workflow findings for {rel}: {findings_by_file.get(rel)}"
+        )
+    assert findings_by_file.get(".github/workflows/pwn_inline_cr.yml") == {
+        "OCG-CI-001": 1,
+        "OCG-CI-002": 1,
+        "OCG-CI-003": 1,
+    }
+
+
+def test_r8_02b_guard_diff_preserves_line_number_parity_for_non_lf_regex_ast_and_crlf(
+    tmp_path: Path,
+) -> None:
+    """R8-02: Scanner line numbers must match git LF line numbers across \\x0c, bare \\r (AST + regex), and CRLF."""
+    import sys
+
+    from opencopilot import guard
+
+    # Synthetic CRLF unified diff headers must parse cleanly without splitting on interior \x0c or \r
+    crlf_diff = (
+        "diff --git a/demo.py b/demo.py\r\n"
+        "index 0000000..1111111 100644\r\n"
+        "--- /dev/null\r\n"
+        "+++ b/demo.py\r\n"
+        "@@ -0,0 +1,2 @@\r\n"
+        "+# \x0cdiff --git a/fake b/fake\r\n"
+        "+eval(user_input)\r\n"
+    )
+    parsed_crlf, saw_bin = guard._parse_unified_diff_added_lines(crlf_diff)
+    assert saw_bin is False
+    assert parsed_crlf == {"demo.py": {1, 2}}
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    repo = tmp_path / "repo_line_parity"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+
+    # Baseline already contains form-feed / bare-CR / CRLF lines so PR only adds the malicious line(s)
+    (repo / "ff_drift.py").write_bytes(b"# \x0c\x0c\n")
+    (repo / "cr_prev_ast.py").write_bytes(b"# \rfoo\n")
+    (repo / "crlf_file.py").write_bytes(b"x = 1\r\n")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "baseline"], check=True)
+
+    (repo / "ff_drift.py").write_bytes(f'# \x0c\x0c\nAWS_KEY = "{fake_aws}"\n'.encode())
+    (repo / "cr_prev_ast.py").write_bytes(b"# \rfoo\neval(user_input)\n")
+    (repo / "cr_same_ast.py").write_bytes(b"# comment\reval(user_input)\n")
+    (repo / "crlf_file.py").write_bytes(
+        f'x = 1\r\nAWS_KEY = "{fake_aws}"\r\neval(user_input)\r\n'.encode()
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "incremental malicious lines"], check=True)
+
+    diff_map = _git_diff_added_lines(repo, "HEAD~1...HEAD")
+    assert diff_map == {
+        "ff_drift.py": {2},
+        "cr_prev_ast.py": {2},
+        "cr_same_ast.py": {1},
+        "crlf_file.py": {2, 3},
+    }
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: out={proc.stdout} err={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    got = {(f["file"], f["rule_id"], f["line"]) for f in payload["findings"]}
+    assert got == {
+        ("ff_drift.py", "OCG-SEC-001", 2),
+        ("cr_prev_ast.py", "OCG-PY-001", 2),
+        ("cr_same_ast.py", "OCG-PY-001", 1),
+        ("crlf_file.py", "OCG-SEC-001", 2),
+        ("crlf_file.py", "OCG-PY-001", 3),
+    }
+
+

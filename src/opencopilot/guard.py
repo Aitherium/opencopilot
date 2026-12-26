@@ -189,6 +189,39 @@ def _is_text_file(path: Path, max_bytes: int = 1_000_000) -> bool:
         return False
 
 
+_AST_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
+_YAML_NON_LF_BREAK_RE = re.compile(r"[\r\x85\u2028\u2029]")
+
+
+def _split_lf_lines(text: str) -> list[str]:
+    """Split text strictly on LF ('\\n') to match git's line numbering.
+
+    Strips a single trailing '\\r' per line for CRLF compatibility while never
+    splitting on bare '\\r', '\\x0c', '\\u2028', '\\u2029', '\\x0b', or '\\x85'.
+    """
+    if not text:
+        return []
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
+def _build_ast_to_lf_line_map(text: str) -> list[int]:
+    """Map 1-based Python AST line numbers to 1-based git LF ('\\n') line numbers.
+
+    Python's parser advances ``lineno`` on ``\\r\\n``, ``\\n``, and bare ``\\r``,
+    whereas git counts diff line numbers strictly on ``\\n``.
+    """
+    ast_to_lf = [0, 1]
+    lf_line = 1
+    for m in _AST_NEWLINE_RE.finditer(text):
+        if m.group(0) != "\r":
+            lf_line += 1
+        ast_to_lf.append(lf_line)
+    return ast_to_lf
+
+
 def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -> list[Finding]:
     findings: list[Finding] = []
     try:
@@ -196,11 +229,16 @@ def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -
     except SyntaxError:
         return findings
 
-    lines = text.splitlines()
+    ast_to_lf = _build_ast_to_lf_line_map(text) if "\r" in text else None
+    lines = _split_lf_lines(text)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        lineno = getattr(node, "lineno", 1)
+        raw_lineno = getattr(node, "lineno", 1)
+        if ast_to_lf is not None and 0 < raw_lineno < len(ast_to_lf):
+            lineno = ast_to_lf[raw_lineno]
+        else:
+            lineno = raw_lineno
         if allowed_lines is not None and lineno not in allowed_lines:
             continue
 
@@ -297,75 +335,76 @@ def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -
 
 def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> list[Finding]:
     findings: list[Finding] = []
-    lines = text.splitlines()
+    lines = _split_lf_lines(text)
     has_prt = False
     for idx, line in enumerate(lines, start=1):
         if allowed_lines is not None and idx not in allowed_lines:
             continue
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
+        for sub_line in _YAML_NON_LF_BREAK_RE.split(line):
+            stripped = sub_line.strip()
+            if stripped.startswith("#"):
+                continue
 
-        if re.search(r"\bpull_request_target\b", line):
-            has_prt = True
-            findings.append(
-                Finding(
-                    rule_id="OCG-CI-001",
-                    severity="high",
-                    category="ci-cd",
-                    file=rel_path,
-                    line=idx,
-                    title="Workflow uses privileged `pull_request_target` trigger",
-                    evidence=stripped[:140],
-                    remediation="Use `pull_request` unless strictly necessary, and never checkout untrusted PR head code under `pull_request_target`.",
-                    cwe="CWE-269",
-                )
-            )
-        if re.search(r"\bpermissions:\s*write-all\b", line):
-            findings.append(
-                Finding(
-                    rule_id="OCG-CI-002",
-                    severity="high",
-                    category="ci-cd",
-                    file=rel_path,
-                    line=idx,
-                    title="Overly broad `permissions: write-all` in GitHub Actions",
-                    evidence=stripped[:140],
-                    remediation="Scope workflow permissions to least privilege (e.g., `contents: read`).",
-                    cwe="CWE-250",
-                )
-            )
-        if GHA_UNTRUSTED_EXPR.search(line):
-            findings.append(
-                Finding(
-                    rule_id="OCG-CI-003",
-                    severity="critical",
-                    category="ci-cd",
-                    file=rel_path,
-                    line=idx,
-                    title="Untrusted GitHub event expression interpolated in workflow",
-                    evidence=stripped[:140],
-                    remediation="Pass untrusted event fields through an intermediate `env:` variable instead of `${{ ... }}` inside `run:`.",
-                    cwe="CWE-78",
-                )
-            )
-        m = GHA_USES_RE.match(line)
-        if m:
-            action_ref, tag = m.group(1), m.group(2)
-            if not action_ref.startswith("./") and not SHA40_RE.match(tag) and not action_ref.startswith("actions/"):
+            if re.search(r"\bpull_request_target\b", sub_line):
+                has_prt = True
                 findings.append(
                     Finding(
-                        rule_id="OCG-CI-004",
-                        severity="medium",
-                        category="supply-chain",
+                        rule_id="OCG-CI-001",
+                        severity="high",
+                        category="ci-cd",
                         file=rel_path,
                         line=idx,
-                        title=f"Third-party GitHub Action `{action_ref}@{tag}` not pinned to a full commit SHA",
+                        title="Workflow uses privileged `pull_request_target` trigger",
                         evidence=stripped[:140],
-                        remediation="Pin third-party actions to an immutable 40-character commit SHA.",
-                        cwe="CWE-829",
+                        remediation="Use `pull_request` unless strictly necessary, and never checkout untrusted PR head code under `pull_request_target`.",
+                        cwe="CWE-269",
                     )
                 )
+            if re.search(r"\bpermissions:\s*write-all\b", sub_line):
+                findings.append(
+                    Finding(
+                        rule_id="OCG-CI-002",
+                        severity="high",
+                        category="ci-cd",
+                        file=rel_path,
+                        line=idx,
+                        title="Overly broad `permissions: write-all` in GitHub Actions",
+                        evidence=stripped[:140],
+                        remediation="Scope workflow permissions to least privilege (e.g., `contents: read`).",
+                        cwe="CWE-250",
+                    )
+                )
+            if GHA_UNTRUSTED_EXPR.search(sub_line):
+                findings.append(
+                    Finding(
+                        rule_id="OCG-CI-003",
+                        severity="critical",
+                        category="ci-cd",
+                        file=rel_path,
+                        line=idx,
+                        title="Untrusted GitHub event expression interpolated in workflow",
+                        evidence=stripped[:140],
+                        remediation="Pass untrusted event fields through an intermediate `env:` variable instead of `${{ ... }}` inside `run:`.",
+                        cwe="CWE-78",
+                    )
+                )
+            m = GHA_USES_RE.match(sub_line)
+            if m:
+                action_ref, tag = m.group(1), m.group(2)
+                if not action_ref.startswith("./") and not SHA40_RE.match(tag) and not action_ref.startswith("actions/"):
+                    findings.append(
+                        Finding(
+                            rule_id="OCG-CI-004",
+                            severity="medium",
+                            category="supply-chain",
+                            file=rel_path,
+                            line=idx,
+                            title=f"Third-party GitHub Action `{action_ref}@{tag}` not pinned to a full commit SHA",
+                            evidence=stripped[:140],
+                            remediation="Pin third-party actions to an immutable 40-character commit SHA.",
+                            cwe="CWE-829",
+                        )
+                    )
     if has_prt and "github.event.pull_request.head" in text:
         findings.append(
             Finding(
@@ -416,7 +455,7 @@ def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
 def scan_file(rel_path: str, text: str, allowed_lines: set[int] | None = None) -> list[Finding]:
     """Run all deterministic OpenCopilot Guard rules against a single file."""
     findings: list[Finding] = []
-    lines = text.splitlines()
+    lines = _split_lf_lines(text)
 
     for idx, line in enumerate(lines, start=1):
         if allowed_lines is not None and idx not in allowed_lines:
@@ -564,18 +603,22 @@ def _parse_unified_diff_added_lines(diff_text: str) -> tuple[dict[str, set[int]]
     cur_line = 0
     in_hunk = False
     saw_binary = False
-    for raw in diff_text.splitlines():
-        if raw.startswith("diff --git "):
+    raw_lines = diff_text.split("\n")
+    if diff_text.endswith("\n"):
+        raw_lines.pop()
+    for raw in raw_lines:
+        hdr = raw.removesuffix("\r")
+        if hdr.startswith("diff --git "):
             cur_file = None
             in_hunk = False
-        elif not in_hunk and (raw.startswith("Binary files ") or raw == "GIT binary patch"):
+        elif not in_hunk and (hdr.startswith("Binary files ") or hdr == "GIT binary patch"):
             saw_binary = True
-        elif not in_hunk and raw.startswith("+++ "):
-            cur_file = _parse_diff_target_path(raw)
+        elif not in_hunk and hdr.startswith("+++ "):
+            cur_file = _parse_diff_target_path(hdr)
             if cur_file is not None:
                 added.setdefault(cur_file, set())
-        elif raw.startswith("@@ "):
-            m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
+        elif hdr.startswith("@@ "):
+            m = re.search(r"\+(\d+)(?:,(\d+))?", hdr)
             if m:
                 cur_line = int(m.group(1))
                 in_hunk = True
@@ -614,14 +657,15 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
             "--",
         ],
         capture_output=True,
-        encoding="utf-8",
-        errors="surrogateescape",
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff failed ({proc.returncode}): {proc.stderr.strip()}")
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff failed ({proc.returncode}): {err}")
 
-    added, saw_binary = _parse_unified_diff_added_lines(proc.stdout)
+    added, saw_binary = _parse_unified_diff_added_lines(
+        proc.stdout.decode("utf-8", errors="surrogateescape")
+    )
 
     if saw_binary:
         names_proc = subprocess.run(
@@ -634,9 +678,12 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
                 "-c",
                 "diff.relative=false",
                 "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
                 "--name-only",
                 "-z",
-                "--diff-filter=ACMR",
+                "--diff-filter=ACMRT",
                 safe_range,
                 "--",
             ],
@@ -697,15 +744,16 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
                     *batch,
                 ],
                 capture_output=True,
-                encoding="utf-8",
-                errors="surrogateescape",
                 check=False,
             )
             if text_proc.returncode != 0:
+                err = text_proc.stderr.decode("utf-8", errors="replace").strip()
                 raise RuntimeError(
-                    f"git diff --text failed ({text_proc.returncode}): {text_proc.stderr.strip()}"
+                    f"git diff --text failed ({text_proc.returncode}): {err}"
                 )
-            extra_added, _ = _parse_unified_diff_added_lines(text_proc.stdout)
+            extra_added, _ = _parse_unified_diff_added_lines(
+                text_proc.stdout.decode("utf-8", errors="surrogateescape")
+            )
             for path_key, line_nums in extra_added.items():
                 added.setdefault(path_key, set()).update(line_nums)
 
@@ -796,7 +844,7 @@ def scan_repository(
         if not _is_text_file(fp):
             continue
         try:
-            text = fp.read_text(encoding="utf-8", errors="replace")
+            text = fp.read_bytes().decode("utf-8", errors="replace")
         except OSError:
             continue
         scanned_files += 1
