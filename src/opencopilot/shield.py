@@ -193,18 +193,21 @@ def _inspect_shell_text_rm(text: str, *, depth: int = 0, cmd_pos_only: bool = Fa
 
 
 _JSON_STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
-_JSON_FLAT_STR_ARRAY_RE = re.compile(r'\[\s*(?:"(?:\\.|[^"\\])*"(?:\s*,\s*"(?:\\.|[^"\\])*")*)\s*\]')
+_JSON_PRIMITIVE_TOKEN = r'(?:"(?:\\.|[^"\\])*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false)'
+_JSON_FLAT_STR_ARRAY_RE = re.compile(
+    r"\[\s*(?:" + _JSON_PRIMITIVE_TOKEN + r"(?:\s*,\s*" + _JSON_PRIMITIVE_TOKEN + r")*)\s*\]"
+)
 
 
 def _inspect_deep_json_text_rm(text: str) -> str | None:
     """Fallback destructive-rm scan for JSON strings too deeply nested for json.loads()."""
     for m in _JSON_FLAT_STR_ARRAY_RE.finditer(text):
         try:
-            arr = json.loads(m.group(0))
+            arr = json.loads(m.group(0), parse_int=lambda _s: 0)
         except (ValueError, RecursionError):
             continue
-        if isinstance(arr, list) and arr and all(isinstance(x, str) for x in arr):
-            hit = _match_rm_segment(arr)
+        if isinstance(arr, list) and arr and all(isinstance(x, (str, int, float, bool)) for x in arr):
+            hit = _match_rm_segment([str(x) for x in arr])
             if hit:
                 return hit
     for m in _JSON_STRING_LITERAL_RE.finditer(text):

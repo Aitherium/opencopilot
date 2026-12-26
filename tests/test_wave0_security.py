@@ -1636,3 +1636,216 @@ def test_t5_c12_03_shield_deep_json_and_nested_containers_never_crash_or_hide_rm
     )
     assert p_ver.returncode == 2, f"verify ultra-deep json: rc={p_ver.returncode} err={p_ver.stderr}"
     assert json.loads(p_ver.stdout)["ok"] is False
+
+
+def test_t5_r6_01_yaml_block_scalar_quote_desync_and_variants_detected(
+    tmp_path: Path,
+) -> None:
+    """T5-R6-01: Indented quotes or # inside YAML block scalars must not desync quote state or bypass OCG-CI-001/005."""
+    import sys
+
+    from opencopilot.guard import _normalize_yaml_workflow, _scan_workflow
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+
+    def _run_guard_case(name: str, base_wf: str | None, pr_wf: str) -> tuple[int, set[str], int, set[str]]:
+        repo = tmp_path / f"repo_t5_r6_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        if base_wf is not None:
+            wf_path.write_text(base_wf, encoding="utf-8")
+        else:
+            wf_path.write_text("name: CI\non:\n  push:\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        p_diff = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        p_full = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        diff_rules = {f["rule_id"] for f in json.loads(p_diff.stdout).get("findings", [])}
+        full_rules = {f["rule_id"] for f in json.loads(p_full.stdout).get("findings", [])}
+        return p_diff.returncode, diff_rules, p_full.returncode, full_rules
+
+    # Vector 1: top-level block scalar containing leading '"' before escaped "pull_request\x5ftarget":
+    vec1_wf = (
+        "name: |\n"
+        '  "\n'
+        "on:\n"
+        '  "pull_request\\x5ftarget":\n'
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          ref: ${{ github.event.pull_request.head.sha }}\n"
+    )
+    norm1, lines1 = _normalize_yaml_workflow(vec1_wf)
+    assert len(norm1) == len(lines1)
+    assert "pull_request_target" in norm1
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("vec1", None, vec1_wf)
+    assert d_rc == 1 and {"OCG-CI-001", "OCG-CI-005"}.issubset(d_rules), f"vec1 diff: {d_rc} {d_rules}"
+    assert f_rc == 1 and {"OCG-CI-001", "OCG-CI-005"}.issubset(f_rules), f"vec1 full: {f_rc} {f_rules}"
+
+    # Vector 2: existing pull_request_target + PR adds - run: | with leading '\'' before dq line continuation
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    vec2_wf = (
+        base_prt
+        + "      - run: |\n"
+        + "          '\n"
+        + "      - uses: actions/checkout@v4\n"
+        + "        with:\n"
+        + '          ref: "${{ github.event.pull_request.\\\n'
+        + '            head.sha }}"\n'
+    )
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("vec2", base_prt, vec2_wf)
+    assert d_rc == 1 and "OCG-CI-005" in d_rules, f"vec2 diff: {d_rc} {d_rules}"
+    assert f_rc == 1 and "OCG-CI-005" in f_rules, f"vec2 full: {f_rc} {f_rules}"
+
+    # Block-scalar header variants (|-, |+, >-, >+, |2, |2-, >-2, header trailing # comment) + blank lines
+    for label, hdr in (
+        ("strip_lit", "|-"),
+        ("keep_lit", "|+"),
+        ("strip_fold", ">-"),
+        ("indent_2", "|2"),
+        ("indent_2_strip", "|2-"),
+        ("fold_strip_2", ">-2"),
+        ("hdr_comment", "| # shell script"),
+    ):
+        wf = (
+            f"name: {hdr}\n"
+            "\n"
+            '  "\n'
+            "\n"
+            "  still literal '\n"
+            "on:\n"
+            '  "pull_request\\x5ftarget":\n'
+            "jobs:\n"
+            "  b:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          ref: ${{ github.event.pull_request.head.sha }}\n"
+        )
+        u_rules = {f.rule_id for f in _scan_workflow(".github/workflows/ci.yml", wf, None)}
+        assert {"OCG-CI-001", "OCG-CI-005"}.issubset(u_rules), f"{label} unit: {u_rules}"
+    # Live-git check on header comment + blank lines variant
+    hdr_comment_wf = (
+        "name: |2- # workflow title block\n"
+        "\n"
+        '  "\n'
+        "\n"
+        "on:\n"
+        '  "pull_request\\x5ftarget":\n'
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          ref: ${{ github.event.pull_request.head.sha }}\n"
+    )
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("hdr_comment_blanks", None, hdr_comment_wf)
+    assert d_rc == 1 and {"OCG-CI-001", "OCG-CI-005"}.issubset(d_rules), f"hdr_comment diff: {d_rc} {d_rules}"
+    assert f_rc == 1 and {"OCG-CI-001", "OCG-CI-005"}.issubset(f_rules), f"hdr_comment full: {f_rc} {f_rules}"
+
+    # Literal '#' inside block scalar must NOT be stripped as a YAML comment
+    lit_hash_wf = (
+        base_prt
+        + "      - run: | # shell script\n"
+        + "          # echo\n"
+        + "          echo ${{ github.event.pull_request.head.ref }}\n"
+    )
+    norm_h, lines_h = _normalize_yaml_workflow(lit_hash_wf)
+    assert len(norm_h) == len(lines_h)
+    assert "# echo" in norm_h
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("literal_hash", base_prt, lit_hash_wf)
+    assert d_rc == 1 and "OCG-CI-005" in d_rules, f"literal_hash diff: {d_rc} {d_rules}"
+    assert f_rc == 1 and "OCG-CI-005" in f_rules, f"literal_hash full: {f_rc} {f_rules}"
+
+    # Sibling mapping key immediately after - run: | (exits block scalar at key column)
+    sibling_wf = (
+        base_prt
+        + "      - run: |\n"
+        + '          "\n'
+        + "        env:\n"
+        + '          REF: "${{ github.event.pull_request.\\\n'
+        + '            head.sha }}"\n'
+    )
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("sibling_after_block", base_prt, sibling_wf)
+    assert d_rc == 1 and "OCG-CI-005" in d_rules, f"sibling diff: {d_rc} {d_rules}"
+    assert f_rc == 1 and "OCG-CI-005" in f_rules, f"sibling full: {f_rc} {f_rules}"
+
+    # Node-property tag + multiline plain-scalar quote continuation must not desync
+    for extra_label, extra_wf in (
+        (
+            "tag_block",
+            'name: !!str |\n  "\non:\n  !!str "pull_request\\x5ftarget":\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n',
+        ),
+        (
+            "plain_cont",
+            'name: hello\n  "world\non:\n  "pull_request\\x5ftarget":\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          ref: ${{ github.event.pull_request.head.sha }}\n',
+        ),
+    ):
+        u_rules = {f.rule_id for f in _scan_workflow(".github/workflows/ci.yml", extra_wf, None)}
+        assert {"OCG-CI-001", "OCG-CI-005"}.issubset(u_rules), f"{extra_label} unit: {u_rules}"
+
+    # Negative check: comments (including block-header comment) and normal block quotes produce ZERO false positives
+    safe_block_wf = (
+        "name: CI\n"
+        "on: push  # not pull_request_target\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: | # not pull_request_target or github.event.pull_request.head\n"
+        '          echo "hello"\n'
+        "          echo 'world'\n"
+        "      # github.event.pull_request.head.sha\n"
+    )
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("safe_block_comments", None, safe_block_wf)
+    assert d_rc == 0 and d_rules == set(), f"safe_block diff fp: {d_rc} {d_rules}"
+    assert f_rc == 0 and f_rules == set(), f"safe_block full fp: {f_rc} {f_rules}"
+
+
+def test_t5_r6_01_shield_deep_json_mixed_primitive_array_blocked() -> None:
+    """Deeply nested JSON arrays mixing strings and primitive literals must still trigger OCS-TOOL-001."""
+    from opencopilot import shield
+
+    mixed_int = "[" * 10000 + '"rm", "-rf", "/", 1' + "]" * 10000
+    mixed_bool = "[" * 10000 + '"rm", "-rf", "/", true' + "]" * 10000
+    for payload in (mixed_int, mixed_bool):
+        assert shield.find_destructive_rm(payload) is not None
+        verdict = shield.guard_tool_call("bash", payload)
+        assert verdict.safe is False and verdict.verdict == "block"
+        assert any(m["rule_id"] == "OCS-TOOL-001" for m in verdict.matches)
