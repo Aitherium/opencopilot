@@ -6591,3 +6591,910 @@ def test_guard_t5_r6n_expect_token_hash_ws_and_inner_quoted_dedent_dual_mode_liv
         got_rules = {f["rule_id"] for f in findings}
         assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
         assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
+def test_guard_t5_r6o_airgapped_dual_sound_shadow_and_watermark_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 6o: air-gapped post-dedent watermarks, clamped inner indent floors,
+    one-shot post-dedent flow revisit, and 5-mode dual-parity shadow scan."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+    base_xjob_prt = (
+        "name: CI\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  a:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+
+    cases: list[tuple[str, str, str, set[int] | None, int, set[str], bool]] = [
+        # r45: R6N_01a..R6N_01l + R6N_FP_benign_dash_dq_cmt
+        (
+            "R6N_01a_v11_col0_dq_pwn",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '"\n'
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6N_01b_v11_col2_dq_val_pwn",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '  "\n'
+            + '          : "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6N_01c_v11_col2_sq_val_pwn",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          &a: hi\n"
+            + "          ? 'hello\n"
+            + "  '\n"
+            + "          : '\n"
+            + "            ${{ github.event[''pull_request''][''head''].sha }}'\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6N_01d_v11_col0_dq_ci001",
+            base_clean,
+            'name: Base\non:\n  &a: hi\n  ? "hello\n"\n  : "\n    pull_\\x72equest_target"\n'
+            + "jobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+            {2, 3, 4, 5, 6, 7},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "R6N_01e_v11_col6_dq_step_pwn",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6N_01f_v11_col2_world_q_pwn",
+            base_prt,
+            base_prt
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + "  world\n"
+            + '  "\n'
+            + '          : "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6N_01g_v11_col6_world_q_pwn",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + "      world\n"
+            + '      "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6N_01h_v11_col6_fakekey_q_pwn",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + "      fake_key: 1\n"
+            + '      "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6N_01i_v11_col6_colon_q_step",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      : "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6N_01j_v11_col6_dash_q_step",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      - "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6N_01k_v12_b_colon_dq_ctrl",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hi\n      ? "hello\n'
+            + '  b: "\n    pull_\\x72equest_target"\n',
+            {3, 4, 5, 6, 7, 8, 9},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "R6N_01l_v12_col6_dash_open_ctrl",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      - "\n'
+            + '        pull_\\x72equest_target"\n',
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "R6N_FP_benign_dash_dq_cmt",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    steps:\n      - name:\n          &a: hi\n'
+            + '          ? "hello\n      - "ok" # pull_request_target\n',
+            None,
+            0,
+            set(),
+            True,
+        ),
+        # r46: R6n_01a..R6n_01g & R6n_02a..R6n_02d
+        (
+            "R6n_01a_dq_hash_pipe_ref_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + '          ? "open\n'
+            + '# ": |\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6n_01b_dq_hash_fold_ref_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + '          ? "open\n'
+            + '# ": >\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6n_01c_dq_hash_pipe_bslash_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + '          ? "open\n'
+            + '# ": |\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + "            ${{ github.event.pull_\\\n"
+            + '            request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6n_01d_sq_hash_pipe_run_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + "          ? 'open\n"
+            + "# ': |\n"
+            + "      - run: '\n"
+            + "          echo ${{ github.event[''pull_request''][''head''].sha }}'\n",
+            {9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6n_01e_flow_dq_dash_colon_pipe_ci005",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + '          ? ["open\n'
+            + '#"]- : |\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6n_01f_dq_hash_pipe_ci001",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    steps:\n      - run:\n          &a: hello\n'
+            + '          ? "open\n# ": |\n      - run: "\n          pull_\\x72equest_target"\n',
+            {6, 7, 8, 9, 10, 11},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "R6n_01g_flow_dash_pipe_poison_ci001",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    steps:\n      - run:\n          &a: hello\n'
+            + '          ? ["open\n# "] - |\n      - run:\n          &b: world\n'
+            + '          ? "\n            pull_\\x72equest_target"\n          : 1\n',
+            {6, 7, 8, 9, 10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "R6n_02a_flow_until_dq_ci001",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? [unclosed\n'
+            + '  b:\n    run: |\n      echo, "hello\n'
+            + '  c:\n    run:\n      &c: world\n      ? k : ["\n        pull_\\x72equest_target"]\n',
+            {11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "R6n_02b_flow_until_dq_ci005",
+            base_xjob_prt,
+            'name: CI\non:\n  pull_request_target:\njobs:\n'
+            + '  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run:\n          &a: hello\n          ? [unclosed\n'
+            + '  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          echo, "hello\n'
+            + '  c:\n    runs-on: ubuntu-latest\n    steps:\n      - run:\n          &c: world\n'
+            + '          ? k : ["\n            ${{ github.event.\\x70ull_request.head.sha }}"]\n',
+            {17, 18, 19, 20, 21, 22},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6n_02c_flow_until_sq_ci005",
+            base_xjob_prt,
+            "name: CI\non:\n  pull_request_target:\njobs:\n"
+            + "  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run:\n          &a: hello\n          ? [unclosed\n"
+            + "  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          echo, 'hello\n"
+            + "  c:\n    runs-on: ubuntu-latest\n    steps:\n      - run:\n          &c: world\n"
+            + "          ? k : ['\n            echo ${{ github.event[''pull_request''][''head''].sha }}']\n",
+            {17, 18, 19, 20, 21, 22},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6n_02d_flow_until_brace_eof_ci001",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? {{unclosed\n'
+            + '  b:\n    run: |\n      echo, "hello\n'
+            + '  c:\n    run:\n      &c: world\n      ? k : {x: "\n        pull_\\x72equest_target"}\n',
+            {11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        # Explorer 8 cases
+        (
+            "R6O_BLOCK_SWALLOW_01",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      "\n'
+            + "        run: |\n"
+            + '          echo "\n'
+            + "          # ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6O_BLOCK_SWALLOW_02",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: " # ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6O_BLOCK_SWALLOW_02b",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: " : ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6O_HASH_STEP_03",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + "#bar\n"
+            + '          "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6O_BAR_QUOTE_THEN_QMARK_DQ",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n'
+            + '      ? "foo\nbar"\n      ? "pull_\\x72equest_target"\n      : 1\n',
+            {5, 6, 7, 8, 9, 10},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "R6O_FLOW_POISON_COL0_GLUED_2",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? [unclosed\n'
+            + '  b:\n    run: |\n      echo, "hello\n'
+            + '  c:\n    run:\n      &c: world\n      ? [\n"\n  pull_\\x72equest_target"]\n',
+            {11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "R6O_HASH_PLAIN_SWALLOW",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + '          ? "open\n'
+            + '# ": foo\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "H4_hash_quote_nl_colon_dq",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n'
+            + '      ? "foo\n# "\n      : "pull_\\x72equest_target"\n',
+            {5, 6, 7, 8, 9},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "H5_v11_hash_inside_dq_then_amp_fp",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n'
+            + '      ? "foo\n#bar\n      "\n      : &pull_request_target "safe"\n',
+            None,
+            0,
+            set(),
+            True,
+        ),
+        (
+            "R6O_DQ_COL0_THEN_AMP_FP",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n'
+            + '      ? "foo\n"\n      : &pull_request_target "safe"\n',
+            None,
+            0,
+            set(),
+            False,
+        ),
+        (
+            "A1_dash_pipe_v12",
+            base_clean,
+            "name: CI\non: push\njobs:\n  a:\n    steps:\n      - run:\n"
+            + "          &a: hello\n          - |\n            # pull_request_target\n",
+            None,
+            0,
+            set(),
+            True,
+        ),
+        (
+            "A1_dash_dq_v12",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    steps:\n      - run:\n'
+            + '          &a: hello\n          - "foo # pull_request_target\n',
+            None,
+            0,
+            set(),
+            False,
+        ),
+        (
+            "A1_bare_dq_v12",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    steps:\n      - run:\n'
+            + '          &a: hello\n          "foo # pull_request_target\n',
+            None,
+            0,
+            set(),
+            False,
+        ),
+        # Explorer 9 Combos (8A..14H) + unified superset edge cases
+        (
+            "Combo_8A_posix_colon_cmd",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      "\n'
+            + '        run: ": && echo ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Combo_8B_v12_after_dedent_dq",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      - name: "\n'
+            + "          world\n"
+            + '          "\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17, 18},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Combo_8C_opposite_sq_inside_dq",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + "          ref: '\n"
+            + "            ${{ github.event[''pull_request''][''head''].sha }}'\n"
+            + "        env:\n"
+            + '          X: "\n'
+            + '            ok"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Combo_13B_inductive_chain",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + "            ok\n"
+            + '            "\n'
+            + '      - run: "\n'
+            + '          echo ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Combo_13E_block_scalar_chain",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      "\n'
+            + "        run: |\n"
+            + '          echo "\n'
+            + '          "\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Combo_13F_plain_chain",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + '      "\n'
+            + "        desc:\n"
+            + '          foo"\n'
+            + '          "\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "Combo_14_col0_line_plain_swallow",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + "col0_line\n"
+            + '          "\n'
+            + "        run: |\n"
+            + '          echo "\n'
+            + '          # ${{ github.event.pull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Combo_14F_block_scalar_swallow",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + "k: |1\n"
+            + '          "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Combo_14G_flow_plain_swallow",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + "k: [a\n"
+            + '          "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Combo_14H_opposite_quote_swallow",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + "k: 'foo\n"
+            + '          "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            + "        env:\n"
+            + "          Y: '\n"
+            + "            ok'\n",
+            {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "Combo_14_13F_col0_plain_colon_chain",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "foo\n'
+            + 'bar"\n'
+            + "        desc:\n"
+            + '          foo"\n'
+            + '          "\n'
+            + "      - uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6O_SINGLE_LINE_COLON_DQ",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello : "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "R6O_INDENTED_HASH_DQ",
+            base_prt,
+            base_prt
+            + "      - name:\n"
+            + "          &a: hi\n"
+            + '          ? "hello\n'
+            + "          #indented\n"
+            + '          "\n'
+            + "        uses: actions/checkout@v4\n"
+            + "        with:\n"
+            + '          ref: "\n'
+            + '            ${{ github.event.\\x70ull_request.head.sha }}"\n',
+            {9, 10, 11, 12, 13, 14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "R6O_FP_TRAILING_SPACE_QUOTE_CMT",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? [unclosed\n'
+            + '  b:\n    run: |\n      echo, "hello\n'
+            + '  c:\n    run: "foo " # pull_request_target\n    d: "bar "\n',
+            None,
+            0,
+            set(),
+            True,
+        ),
+    ]
+
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, _base_wf, wf, allowed, _exp_rc, exp_rules, _run_live in cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            found = guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)
+            got = {f.rule_id for f in found}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+
+        # Strictly O(N) anti-DoS probes for Round 6o (< 0.50s direct)
+        for dos_name, dos_payload in (
+            (
+                "col0_x_dq_bomb",
+                "jobs:\n  b:\n    steps:\n      - run:\n"
+                + ('          &a: hi\n          ? "\nx\n          "\n' * 2_000),
+            ),
+            (
+                "nested_k_dq_chain",
+                "jobs:\n  b:\n    steps:\n"
+                + "".join(f'      - k{j}:\n          &a: hi\n          ? "open\n      "\n' for j in range(1_000)),
+            ),
+            (
+                "v11_col6_dash_dq_chain",
+                "jobs:\n  b:\n    steps:\n"
+                + "".join(
+                    '      - name:\n          &a: hi\n          ? "hello\n      - "\n'
+                    '        uses: actions/checkout@v4\n        with:\n          ref: "\n            ok"\n'
+                    for _ in range(1_000)
+                ),
+            ),
+            (
+                "chained_shadow_dq_chain",
+                'jobs:\n  b:\n    steps:\n      - name:\n          &a: hi\n          ? "hello\n      "\n'
+                + "".join('        ref: "\n          ok\n          "\n' for _ in range(2_000)),
+            ),
+            (
+                "xjob_hash_pipe_dq",
+                "jobs:\n  b:\n    steps:\n"
+                + "".join(
+                    '      - run:\n          &a: hello\n          ? "open\n# ": |\n      - run: "\n          ok"\n'
+                    for _ in range(2_000)
+                ),
+            ),
+            (
+                "xjob_bracket_comma_dq",
+                "jobs:\n"
+                + "".join(
+                    f'  a{j}:\n    run:\n      &a: hello\n      ? [unclosed\n'
+                    f'  b{j}:\n    run: |\n      echo, "hello\n'
+                    f'  c{j}:\n    run:\n      &c: world\n      ? k : ["\n        ok"]\n'
+                    for j in range(1_000)
+                ),
+            ),
+            (
+                "nested_bracket_poison_2k",
+                "".join(f"a{j}:\n  &a: x\n  ? [\n" for j in range(2_000)) + "z:\n" + "  ]\n" * 2_000,
+            ),
+        ):
+            t0 = time.perf_counter()
+            dn, dl = guard_mod._normalize_yaml_workflow(dos_payload)
+            dt = time.perf_counter() - t0
+            assert len(dn) == len(dl), f"{mode_name}/{dos_name}: len mismatch"
+            assert dt < 0.50, f"{mode_name}/{dos_name}: took {dt:.4f}s (budget < 0.50s)"
+
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification across representative Round 6o cases
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    for name, base_wf, pr_wf, _allowed, exp_rc, exp_rules, run_live in cases:
+        if not run_live:
+            continue
+        repo = tmp_path / f"repo_t5_r6o_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings = json.loads(proc.stdout).get("findings", [])
+        got_rules = {f["rule_id"] for f in findings}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
