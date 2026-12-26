@@ -3448,3 +3448,266 @@ def test_guard_t5_r6g_01_02_flow_anchor_tag_explicit_key_and_linear_amp_dual_mod
         got_rules = {f["rule_id"] for f in json.loads(proc.stdout).get("findings", [])}
         assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
         assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
+def test_guard_t5_r6h_01_03_flow_value_context_dual_sound_anchor_and_flow_question_dual_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T5-R6h-01..03: Sound flow_in_value tracking, dual-sound YAML 1.1/1.2 &anchor suffix emission, unconditional flow '?'/'':', exact line alignment, and O(N) anti-DoS."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+
+    # T5-R6h-01 (H1_*): valid YAML 1.2 flow mapping values with &a:b + newline/tag + quote
+    h1_nl_dq_std = base_prt + '      - {run: &a:b\n "echo\n # ${{ github.event.pull_request.head.sha }}"}\n'
+    h1_nl_sq_std = base_prt + "      - {run: &a:b\n 'echo\n # ${{ github.event.pull_request.head.sha }}'}\n"
+    h1_tag_dq_std = base_prt + '      - {run: &a:b !!str "echo\n # ${{ github.event.pull_request.head.sha }}"}\n'
+    h1_vtag_dq_std = (
+        base_prt + '      - {run: &a:b !<tag:yaml.org,2002:str> "echo\n # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    h1_tag_sq_std = base_prt + "      - {run: &a:b !!str 'echo\n # ${{ github.event.pull_request.head.sha }}'}\n"
+
+    h1_nl_dq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {run: &a:b\n "echo\n # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    h1_nl_sq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - {run: &a:b\n 'echo\n # ${{ github.event.pull_request.head.sha }}'}\n"
+    )
+    h1_tag_dq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {run: &a:b !!str "echo\n # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    h1_vtag_dq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {run: &a:b !<tag:yaml.org,2002:str> "echo\n # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    h1_tag_sq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - {run: &a:b !!str 'echo\n # ${{ github.event.pull_request.head.sha }}'}\n"
+    )
+    h1_flow_key_nl_dq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {&a:b\n "echo\n # ${{ github.event.pull_request.head.sha }}": 1}\n'
+    )
+    h1_flow_seq_nl_dq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - [&a:b\n "echo\n # ${{ github.event.pull_request.head.sha }}"]\n'
+    )
+    h1_benign_val_anchor_prt = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+        '      - {name: &a:pull_request_target "safe"}\n'
+    )
+
+    # T5-R6h-02 (H2_*): valid YAML 1.1 &k:payload with trailing quote (dual-sound suffix emission)
+    h2_space_dq = base_prt + '      - {&k:github.event.pull_request.head.sha "x"}\n'
+    h2_space_sq = base_prt + "      - {&k:github.event.pull_request.head.sha 'x'}\n"
+    h2_unclosed_dq = base_prt + '      - {&k:github.event.pull_request.head.sha "x}\n'
+    h2_prt_space_dq = '- {&k:pull_request_target "x"}\n'
+    h2_seq_space_dq = base_prt + '      - [&k:github.event.pull_request.head.sha "x"]\n'
+    h2_space_dq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {&k:github.event.pull_request.head.sha "x"}\n'
+    )
+    h2_colon_dq_direct = base_prt + '      - {&k:github.event.pull_request.head.sha:"x"}\n'
+    h2_seq_colon_dq_direct = base_prt + '      - [&k:github.event.pull_request.head.sha:"x"]\n'
+    h2_prt_colon_dq_direct = '- {&k:pull_request_target:"x"}\n'
+    h2_line_alignment = (
+        base_prt
+        + '      - {&k:benign "x"}\n'
+        + "      - run: echo ${{ github.event.pull_request.head.sha }}\n"
+    )
+    h2_line_alignment_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {&k:benign "x"}\n'
+        + "      - run: echo ${{ github.event.pull_request.head.sha }}\n"
+    )
+
+    # T5-R6h-03 (Q1..Q10): unconditional flow '?' KeyToken & flow ':' prev_was_json_like
+    q1_q_colon_dq = base_prt + '      - {?:"echo\n        # ${{ github.event.pull_request.head.sha }}"}\n'
+    q2_q_colon_sq = base_prt + "      - {?:'echo\n        # ${{ github.event.pull_request.head.sha }}'}\n"
+    q3_q_dq = base_prt + '      - {?"echo\n        # ${{ github.event.pull_request.head.sha }}"}\n'
+    q4_q_sq = base_prt + "      - {?'echo\n        # ${{ github.event.pull_request.head.sha }}'}\n"
+    q5_q_amp_colon_dq = base_prt + '      - {?&k:"echo\n        # ${{ github.event.pull_request.head.sha }}"}\n'
+    q6_q_tag_colon_dq = base_prt + '      - {?!!str :"echo\n        # ${{ github.event.pull_request.head.sha }}"}\n'
+    q7_seq_q_dq = base_prt + '      - [?"echo\n        # ${{ github.event.pull_request.head.sha }}"]\n'
+    q8_seq_q_colon_colon_dq = base_prt + '      - [?::"echo\n        # ${{ github.event.pull_request.head.sha }}"]\n'
+    q9_q_colon_dq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {?:"echo\n        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    q10_q_dq_tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {?"echo\n        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+
+    dual_cases: list[tuple[str, str, set[int] | None, set[str], tuple[str, int] | None]] = [
+        ("h1_nl_dq_tab", h1_nl_dq_tab, {9, 10, 11, 12}, {"OCG-CI-005"}, None),
+        ("h1_nl_sq_tab", h1_nl_sq_tab, {9, 10, 11, 12}, {"OCG-CI-005"}, None),
+        ("h1_tag_dq_tab", h1_tag_dq_tab, {9, 10, 11}, {"OCG-CI-005"}, None),
+        ("h1_vtag_dq_tab", h1_vtag_dq_tab, {9, 10, 11}, {"OCG-CI-005"}, None),
+        ("h1_tag_sq_tab", h1_tag_sq_tab, {9, 10, 11}, {"OCG-CI-005"}, None),
+        ("h1_flow_key_nl_dq_tab", h1_flow_key_nl_dq_tab, {9, 10, 11, 12}, {"OCG-CI-005"}, None),
+        ("h1_flow_seq_nl_dq_tab", h1_flow_seq_nl_dq_tab, {9, 10, 11, 12}, {"OCG-CI-005"}, None),
+        ("h1_benign_val_anchor_prt", h1_benign_val_anchor_prt, None, set(), None),
+        ("h2_space_dq", h2_space_dq, {9}, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_space_sq", h2_space_sq, {9}, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_unclosed_dq", h2_unclosed_dq, {9}, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_prt_space_dq", h2_prt_space_dq, None, {"OCG-CI-001"}, ("OCG-CI-001", 1)),
+        ("h2_seq_space_dq", h2_seq_space_dq, {9}, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_space_dq_tab", h2_space_dq_tab, {9, 10}, {"OCG-CI-005"}, ("OCG-CI-005", 10)),
+        ("h2_colon_dq_direct", h2_colon_dq_direct, {9}, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_seq_colon_dq_direct", h2_seq_colon_dq_direct, {9}, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_prt_colon_dq_direct", h2_prt_colon_dq_direct, None, {"OCG-CI-001"}, ("OCG-CI-001", 1)),
+        ("h2_line_alignment", h2_line_alignment, {10}, {"OCG-CI-005"}, ("OCG-CI-005", 10)),
+        ("h2_line_alignment_tab", h2_line_alignment_tab, {11}, {"OCG-CI-005"}, ("OCG-CI-005", 11)),
+        ("q1_q_colon_dq", q1_q_colon_dq, {9, 10}, {"OCG-CI-005"}, None),
+        ("q2_q_colon_sq", q2_q_colon_sq, {9, 10}, {"OCG-CI-005"}, None),
+        ("q3_q_dq", q3_q_dq, {9, 10}, {"OCG-CI-005"}, None),
+        ("q4_q_sq", q4_q_sq, {9, 10}, {"OCG-CI-005"}, None),
+        ("q5_q_amp_colon_dq", q5_q_amp_colon_dq, {9, 10}, {"OCG-CI-005"}, None),
+        ("q6_q_tag_colon_dq", q6_q_tag_colon_dq, {9, 10}, {"OCG-CI-005"}, None),
+        ("q7_seq_q_dq", q7_seq_q_dq, {9, 10}, {"OCG-CI-005"}, None),
+        ("q8_seq_q_colon_colon_dq", q8_seq_q_colon_colon_dq, {9, 10}, {"OCG-CI-005"}, None),
+        ("q9_q_colon_dq_tab", q9_q_colon_dq_tab, {9, 10, 11}, {"OCG-CI-005"}, None),
+        ("q10_q_dq_tab", q10_q_dq_tab, {9, 10, 11}, {"OCG-CI-005"}, None),
+    ]
+
+    stdlib_only_v12_cases: list[tuple[str, str, set[int], set[str]]] = [
+        ("h1_nl_dq_std", h1_nl_dq_std, {9, 10, 11}, {"OCG-CI-005"}),
+        ("h1_nl_sq_std", h1_nl_sq_std, {9, 10, 11}, {"OCG-CI-005"}),
+        ("h1_tag_dq_std", h1_tag_dq_std, {9, 10}, {"OCG-CI-005"}),
+        ("h1_vtag_dq_std", h1_vtag_dq_std, {9, 10}, {"OCG-CI-005"}),
+        ("h1_tag_sq_std", h1_tag_sq_std, {9, 10}, {"OCG-CI-005"}),
+    ]
+
+    stress_payloads: list[tuple[str, str]] = [
+        ("amp_repeat_8k", "[" + "&a:" * 8_000 + "x]\n"),
+        ("amp_repeat_nl_8k", "[" + "&a:\n" * 4_000 + "x]\n"),
+        ("amp_repeat_comment_8k", "[" + "&a: # c\n" * 4_000 + "x]\n"),
+        ("amp_repeat_quote_8k", "[" + "&a:" * 4_000 + " " * 4_000 + '"x"]\n'),
+        ("amp_repeat_spaces_8k", "[" + "&a:b" + " " * 8_000 + "x]\n"),
+        ("q_colon_8k", "[" + "?:" * 4_000 + '"x"]\n'),
+        ("amp_tail_ws_comment_8k", "[" + "&a:" * 4_000 + "\n # c\n" * 2_000 + "x]\n"),
+        ("amp_b_repeat_ws_quote_8k", "[" + "&a:b " * 2_000 + "\n # c\n" * 2_000 + '"x"]\n'),
+        ("amp_repeat_tag_ws_8k", "[" + "&a:" * 4_000 + " !!str " + "\n # c\n" * 2_000 + '"x"]\n'),
+    ]
+
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, wf, allowed, exp_rules, exact_ln in dual_cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            fs = guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)
+            got = {f.rule_id for f in fs}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+            if exact_ln is not None:
+                assert exact_ln in {(f.rule_id, f.line) for f in fs}, f"{mode_name}/{name}: exact_ln={exact_ln} fs={fs}"
+
+        if mode_name == "stdlib_only":
+            for name, wf, allowed, exp_rules in stdlib_only_v12_cases:
+                norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+                assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+                got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+                assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+
+        for label, payload in stress_payloads:
+            t0 = time.perf_counter()
+            norm_s, lines_s = guard_mod._normalize_yaml_workflow(payload)
+            dt_s = time.perf_counter() - t0
+            assert len(norm_s) == len(lines_s), f"{mode_name}/{label}: len mismatch"
+            assert dt_s < 0.5, f"{mode_name}/{label}: took {dt_s:.4f}s (budget < 0.5s)"
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification for T5-R6h-01..03
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    live_cases: list[tuple[str, str, str, int, set[str], tuple[str, int] | None]] = [
+        ("h1_nl_dq_tab", base_prt, h1_nl_dq_tab, 1, {"OCG-CI-005"}, None),
+        ("h1_nl_sq_tab", base_prt, h1_nl_sq_tab, 1, {"OCG-CI-005"}, None),
+        ("h1_tag_dq_tab", base_prt, h1_tag_dq_tab, 1, {"OCG-CI-005"}, None),
+        ("h1_vtag_dq_tab", base_prt, h1_vtag_dq_tab, 1, {"OCG-CI-005"}, None),
+        ("h1_tag_sq_tab", base_prt, h1_tag_sq_tab, 1, {"OCG-CI-005"}, None),
+        ("h1_benign_val_anchor_prt", base_clean, h1_benign_val_anchor_prt, 0, set(), None),
+        ("h2_space_dq", base_prt, h2_space_dq, 1, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_space_sq", base_prt, h2_space_sq, 1, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_unclosed_dq", base_prt, h2_unclosed_dq, 1, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_prt_space_dq", base_clean, h2_prt_space_dq, 1, {"OCG-CI-001"}, ("OCG-CI-001", 1)),
+        ("h2_seq_space_dq", base_prt, h2_seq_space_dq, 1, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_space_dq_tab", base_prt, h2_space_dq_tab, 1, {"OCG-CI-005"}, ("OCG-CI-005", 10)),
+        ("h2_colon_dq_direct", base_prt, h2_colon_dq_direct, 1, {"OCG-CI-005"}, ("OCG-CI-005", 9)),
+        ("h2_line_alignment_tab", base_prt, h2_line_alignment_tab, 1, {"OCG-CI-005"}, ("OCG-CI-005", 11)),
+        ("q1_q_colon_dq", base_prt, q1_q_colon_dq, 1, {"OCG-CI-005"}, None),
+        ("q2_q_colon_sq", base_prt, q2_q_colon_sq, 1, {"OCG-CI-005"}, None),
+        ("q3_q_dq", base_prt, q3_q_dq, 1, {"OCG-CI-005"}, None),
+        ("q4_q_sq", base_prt, q4_q_sq, 1, {"OCG-CI-005"}, None),
+        ("q5_q_amp_colon_dq", base_prt, q5_q_amp_colon_dq, 1, {"OCG-CI-005"}, None),
+        ("q6_q_tag_colon_dq", base_prt, q6_q_tag_colon_dq, 1, {"OCG-CI-005"}, None),
+        ("q7_seq_q_dq", base_prt, q7_seq_q_dq, 1, {"OCG-CI-005"}, None),
+        ("q8_seq_q_colon_colon_dq", base_prt, q8_seq_q_colon_colon_dq, 1, {"OCG-CI-005"}, None),
+        ("q9_q_colon_dq_tab", base_prt, q9_q_colon_dq_tab, 1, {"OCG-CI-005"}, None),
+        ("q10_q_dq_tab", base_prt, q10_q_dq_tab, 1, {"OCG-CI-005"}, None),
+    ]
+    for name, base_wf, pr_wf, exp_rc, exp_rules, exact_ln in live_cases:
+        repo = tmp_path / f"repo_t5_r6h_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings = json.loads(proc.stdout).get("findings", [])
+        got_rules = {f["rule_id"] for f in findings}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+        if exact_ln is not None:
+            assert any((f["rule_id"], f["line"]) == exact_ln for f in findings), f"live {name}: exact_ln={exact_ln} findings={findings}"
+

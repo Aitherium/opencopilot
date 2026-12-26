@@ -655,6 +655,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
     at_line_indent = True
 
     flow_depth = 0
+    flow_in_value: list[bool] = []
     pending_parent_indent: int | None = None
     line_key_col: int | None = None
     prev_was_json_like = False
@@ -718,6 +719,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
         if col == 0 and (ch == "-" or ch == ".") and _is_doc_marker_at(text, i, n):
             i += 3
             flow_depth = 0
+            flow_in_value.clear()
             pending_parent_indent = None
             line_key_col = None
             prev_was_json_like = False
@@ -750,6 +752,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if flow_depth == 0 and line_key_col is None:
                 line_key_col = col
             flow_depth += 1
+            flow_in_value.append(False)
             prev_was_json_like = False
             at_doc_start = False
             i += 1
@@ -758,6 +761,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
         # Flow collection closers (only when inside a flow collection)
         if (ch == "]" or ch == "}") and flow_depth > 0:
             flow_depth -= 1
+            if flow_in_value:
+                flow_in_value.pop()
             prev_was_json_like = True
             at_doc_start = False
             if flow_depth == 0:
@@ -767,6 +772,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
         # Flow entry separator
         if ch == "," and flow_depth > 0:
+            if flow_in_value:
+                flow_in_value[-1] = False
             prev_was_json_like = False
             at_doc_start = False
             i += 1
@@ -785,14 +792,16 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
         # Explicit mapping key '?'
         if ch == "?" and (
-            i + 1 == n
+            flow_depth > 0
+            or i + 1 == n
             or text[i + 1] in (" ", "\t")
             or text[i + 1] in _YAML_LINE_BREAKS
-            or (flow_depth > 0 and text[i + 1] in _YAML_FLOW_INDICATORS)
         ):
             if flow_depth == 0:
                 pending_parent_indent = col
                 line_key_col = None
+            elif flow_in_value:
+                flow_in_value[-1] = False
             prev_was_json_like = flow_depth > 0
             at_doc_start = False
             i += 1
@@ -809,7 +818,9 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if flow_depth == 0:
                 pending_parent_indent = line_key_col if line_key_col is not None else col
                 line_key_col = None
-            prev_was_json_like = False
+            elif flow_in_value:
+                flow_in_value[-1] = True
+            prev_was_json_like = flow_depth > 0
             at_doc_start = False
             i += 1
             continue
@@ -820,10 +831,11 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 line_key_col = col
             k = i + 1
             first_colon = -1
+            in_flow_val = bool(flow_in_value and flow_in_value[-1])
             while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
                 if text[k] == ":":
                     if (
-                        (flow_depth > 0 and k < amp_non_quote_until)
+                        (flow_depth > 0 and not in_flow_val and k < amp_non_quote_until)
                         or k + 1 == n
                         or text[k + 1] in (" ", "\t")
                         or text[k + 1] in _YAML_LINE_BREAKS
@@ -832,18 +844,56 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                             and (text[k + 1] in _YAML_FLOW_INDICATORS or text[k + 1] in ('"', "'"))
                         )
                     ):
+                        if first_colon >= 0:
+                            suffix = text[first_colon + 1 : k]
+                            if suffix:
+                                if out_chars:
+                                    append_ch(_YAML_TOKEN_SEP)
+                                    extend_ln([lf_line, lf_line, lf_line])
+                                append_ch(suffix)
+                                extend_ln([lf_line] * len(suffix))
                         break
-                    if flow_depth > 0 and first_colon < 0:
+                    if flow_depth > 0 and not in_flow_val and first_colon < 0:
                         first_colon = k
                 k += 1
             else:
                 if first_colon >= 0:
                     q_pos = k
-                    while q_pos < n and text[q_pos] in (" ", "\t"):
-                        q_pos += 1
+                    saw_tag = False
+                    while q_pos < n:
+                        qc = text[q_pos]
+                        if qc in (" ", "\t") or qc in _YAML_LINE_BREAKS:
+                            q_pos += 1
+                            continue
+                        if qc == "#":
+                            m = eol_search(text, q_pos + 1)
+                            q_pos = n if m is None else m.start()
+                            continue
+                        if qc == "!" and not saw_tag:
+                            saw_tag = True
+                            if q_pos + 1 < n and text[q_pos + 1] == "<":
+                                q_pos += 2
+                                while q_pos < n and text[q_pos] != ">" and text[q_pos] not in _YAML_LINE_BREAKS:
+                                    q_pos += 1
+                                if q_pos < n and text[q_pos] == ">":
+                                    q_pos += 1
+                            else:
+                                q_pos += 1
+                                while q_pos < n and text[q_pos] not in _YAML_NODE_PROP_STOPS:
+                                    q_pos += 1
+                            continue
+                        break
                     if q_pos >= n or text[q_pos] not in ('"', "'"):
-                        amp_non_quote_until = max(amp_non_quote_until, k)
+                        amp_non_quote_until = max(amp_non_quote_until, q_pos)
                         k = first_colon
+                    else:
+                        suffix = text[first_colon + 1 : k]
+                        if suffix:
+                            if out_chars:
+                                append_ch(_YAML_TOKEN_SEP)
+                                extend_ln([lf_line, lf_line, lf_line])
+                            append_ch(suffix)
+                            extend_ln([lf_line] * len(suffix))
             prev_was_json_like = flow_depth > 0
             i = k
             continue
