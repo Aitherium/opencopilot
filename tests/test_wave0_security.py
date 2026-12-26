@@ -252,3 +252,128 @@ def test_client_host_matches_domain_blocks_subdomain_spoofs(tmp_path: Path, monk
     assert client._host_matches_domain("aitherium.com", "aitherium.com")
 
 
+def test_t5_c4_01_guard_diff_scans_spaces_unicode_quoted_paths_and_noprefix(tmp_path: Path) -> None:
+    """T5-C4-01: guard --diff must detect findings in paths with spaces, Unicode, C-quotes, and diff.noprefix."""
+    import sys
+
+    from opencopilot import guard
+
+    # Unit checks on _parse_diff_target_path
+    assert guard._parse_diff_target_path("+++ /dev/null") is None
+    assert guard._parse_diff_target_path("+++ /dev/null\t") is None
+    assert guard._parse_diff_target_path("+++ b/My App/api config.py\t") == "My App/api config.py"
+    assert guard._parse_diff_target_path('+++ "b/src/quoted \\"file\\".py"\t') == 'src/quoted "file".py'
+    assert guard._parse_diff_target_path('+++ "b/src/r\\303\\251sum\\303\\251.py"') == "src/résumé.py"
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    # 1. Repo with spaces + Unicode filenames (root & subdir) and deleted file
+    repo = tmp_path / "repo_spaces"
+    (repo / "My App").mkdir(parents=True)
+    (repo / "src").mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    (repo / "obsolete.py").write_text("z = 0\n", encoding="utf-8")
+    (repo / "My App" / "api config.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "src" / "my résumé file.py").write_text("y = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    (repo / "obsolete.py").unlink()
+    (repo / "My App" / "api config.py").write_text(
+        f'x = 1\nAWS_KEY = "{fake_aws}"\neval(user_input)\n',
+        encoding="utf-8",
+    )
+    (repo / "src" / "my résumé file.py").write_text(
+        f'y = 2\nAWS_KEY = "{fake_aws}"\n',
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add secrets in spaced/unicode paths"], check=True)
+
+    root_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert root_proc.returncode == 1, f"root --diff failed: rc={root_proc.returncode} out={root_proc.stdout} err={root_proc.stderr}"
+    root_payload = json.loads(root_proc.stdout)
+    assert root_payload["scanned_files"] == 2
+    assert root_payload["finding_count"] >= 3
+    root_files = {f["file"] for f in root_payload["findings"]}
+    assert "My App/api config.py" in root_files
+    assert "src/my résumé file.py" in root_files
+
+    sub_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo / "My App"), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert sub_proc.returncode == 1, f"subdir --diff failed: rc={sub_proc.returncode} out={sub_proc.stdout} err={sub_proc.stderr}"
+    sub_payload = json.loads(sub_proc.stdout)
+    assert sub_payload["scanned_files"] == 1
+    assert sub_payload["finding_count"] >= 2
+
+    # 2. C-quoted filename containing literal double quote (POSIX)
+    quoted_repo = tmp_path / "repo_quoted"
+    (quoted_repo / "src").mkdir(parents=True)
+    subprocess.run(["git", "-C", str(quoted_repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(quoted_repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(quoted_repo), "config", "user.name", "Sec"], check=True)
+    (quoted_repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(quoted_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(quoted_repo), "commit", "-q", "-m", "init"], check=True)
+
+    quoted_file = quoted_repo / "src" / 'quoted "file".py'
+    quoted_file.write_text(f'AWS_KEY = "{fake_aws}"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(quoted_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(quoted_repo), "commit", "-q", "-m", "add quoted file"], check=True)
+
+    q_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(quoted_repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert q_proc.returncode == 1, f"quoted --diff failed: rc={q_proc.returncode} out={q_proc.stdout} err={q_proc.stderr}"
+    q_payload = json.loads(q_proc.stdout)
+    assert q_payload["scanned_files"] == 1
+    assert q_payload["finding_count"] >= 1
+    assert any(f["file"] == 'src/quoted "file".py' for f in q_payload["findings"])
+
+    # 3. Repo with diff.noprefix=true and diff.mnemonicPrefix=true still detects findings
+    np_repo = tmp_path / "repo_noprefix"
+    np_repo.mkdir()
+    subprocess.run(["git", "-C", str(np_repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(np_repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(np_repo), "config", "user.name", "Sec"], check=True)
+    subprocess.run(["git", "-C", str(np_repo), "config", "diff.noprefix", "true"], check=True)
+    subprocess.run(["git", "-C", str(np_repo), "config", "diff.mnemonicPrefix", "true"], check=True)
+    (np_repo / "a.py").write_text("ok = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(np_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(np_repo), "commit", "-q", "-m", "init"], check=True)
+
+    (np_repo / "a.py").write_text(f'ok = 1\nKEY = "{fake_aws}"\neval(x)\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(np_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(np_repo), "commit", "-q", "-m", "leak"], check=True)
+
+    np_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(np_repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert np_proc.returncode == 1, f"noprefix --diff failed: rc={np_proc.returncode} out={np_proc.stdout} err={np_proc.stderr}"
+    np_payload = json.loads(np_proc.stdout)
+    assert np_payload["scanned_files"] == 1
+    assert np_payload["finding_count"] >= 2
+
+

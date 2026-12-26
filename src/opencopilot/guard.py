@@ -496,11 +496,84 @@ def _validate_diff_range(diff_range: str) -> str:
     return diff_range
 
 
+_GIT_C_ESCAPES: dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    '"': ord('"'),
+    "\\": ord("\\"),
+}
+
+
+def _unquote_git_path(quoted: str) -> str:
+    """Decode a git C-quoted path body (without surrounding double quotes)."""
+    out = bytearray()
+    i = 0
+    n = len(quoted)
+    while i < n:
+        ch = quoted[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = quoted[i + 1]
+            if nxt in _GIT_C_ESCAPES:
+                out.append(_GIT_C_ESCAPES[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in quoted[i + 1 : i + 4]):
+                out.append(int(quoted[i + 1 : i + 4], 8))
+                i += 4
+                continue
+            out.extend(nxt.encode("utf-8", errors="surrogateescape"))
+            i += 2
+            continue
+        out.extend(ch.encode("utf-8", errors="surrogateescape"))
+        i += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
+def _parse_diff_target_path(raw: str) -> str | None:
+    """Parse a unified diff ``+++ `` header line into a repo-relative target path."""
+    if not raw.startswith("+++ "):
+        return None
+    body = raw[4:]
+    if body == "/dev/null" or body.startswith("/dev/null\t"):
+        return None
+    if body.startswith('"'):
+        stripped = body.rstrip("\t")
+        if len(stripped) >= 2 and stripped.endswith('"'):
+            unquoted = _unquote_git_path(stripped[1:-1])
+            if unquoted.startswith("b/"):
+                return unquoted[2:]
+        return None
+    if body.startswith("b/"):
+        return body[2:].rstrip("\t")
+    return None
+
+
 def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int]]:
     """Return {rel_path: {added_line_numbers}} for a git diff range."""
     safe_range = _validate_diff_range(diff_range)
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "-c", "core.quotePath=false", "diff", "-U0", safe_range, "--"],
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-color",
+            "-U0",
+            safe_range,
+            "--",
+        ],
         capture_output=True,
         text=True,
         check=False,
@@ -512,9 +585,10 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
     cur_file: str | None = None
     cur_line = 0
     for raw in proc.stdout.splitlines():
-        if raw.startswith("+++ b/"):
-            cur_file = raw[6:]
-            added.setdefault(cur_file, set())
+        if raw.startswith("+++ "):
+            cur_file = _parse_diff_target_path(raw)
+            if cur_file is not None:
+                added.setdefault(cur_file, set())
         elif raw.startswith("@@ "):
             m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
             if m:
