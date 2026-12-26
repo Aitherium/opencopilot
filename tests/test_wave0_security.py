@@ -2162,3 +2162,273 @@ def test_t5_r6c_02_shield_linear_deep_json_and_rm_segment_anti_redos() -> None:
     ):
         assert shield._inspect_deep_json_text_rm(malicious) is not None
 
+
+def test_t5_r6c_03_in_block_escapes_tab_multiline_quotes_and_csafe_scan_anchor_comments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T5-R6c-01..03: Layer 2 in_block escape/continuation decoding, tab-indented multiline quote closing, and Layer 1 yaml.scan() anchor/tag comment isolation."""
+    import sys
+
+    import opencopilot.guard as guard_mod
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+
+    repro_1a_dual = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - name: "hello\n'
+        + "\t|\n"
+        + '  world"\n'
+        + "      - uses: actions/checkout@v4\n"
+        + "        with:\n"
+        + '          ref: "${{ github.event.pull_request\\\n'
+        + '            \\x2ehead.sha }}"\n'
+    )
+    repro_1a_valid_yaml11 = (
+        base_prt
+        + '      - name: "hello\n'
+        + "\t|\n"
+        + '  world"\n'
+        + "      - uses: actions/checkout@v4\n"
+        + "        with:\n"
+        + '          ref: "${{ github.event.pull_request\\\n'
+        + '            \\x2ehead.sha }}"\n'
+    )
+    repro_1b_flow_pipe = (
+        "{\n"
+        "  a: hello\n"
+        " |\n"
+        "  ,\n"
+        '  "on": {\n'
+        '    "pull_request\\x5ftarget": {}\n'
+        "  },\n"
+        '  "jobs": {\n'
+        '    "b": {\n'
+        '      "runs-on": "ubuntu-latest",\n'
+        '      "steps": [\n'
+        '        { "run": "echo ${{ github.event.pull_request.head.sha }}" }\n'
+        "      ]\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    repro_1b_flow_pipe_cont = (
+        "{\n"
+        "  a: hello\n"
+        " |\n"
+        "  ,\n"
+        '  "on": {\n'
+        '    "pull_request\\\n'
+        ' \\x5ftarget": {}\n'
+        "  },\n"
+        '  "jobs": {\n'
+        '    "b": {\n'
+        '      "runs-on": "ubuntu-latest",\n'
+        '      "steps": [\n'
+        '        { "run": "echo ${{ github.event.pull_request.head.sha }}" }\n'
+        "      ]\n"
+        "    }\n"
+        "  }\n"
+        "}\n"
+    )
+    repro_2a_sq_dual = (
+        base_prt
+        + "      -\trun: echo ok2\n"
+        + "      - run: 'echo\n"
+        + "\t# ${{ github.event.pull_request.head.sha }}'\n"
+    )
+    repro_2a_sq_valid = (
+        base_prt
+        + "      - run: 'echo\n"
+        + "\t# ${{ github.event.pull_request.head.sha }}'\n"
+    )
+    repro_2b_dq_dual = (
+        base_prt
+        + "      -\trun: echo ok2\n"
+        + '      - run: "echo\n'
+        + '\t# ${{ github.event.pull_request.head.sha }}"\n'
+    )
+    repro_2b_dq_valid = (
+        base_prt
+        + '      - run: "echo\n'
+        + '\t# ${{ github.event.pull_request.head.sha }}"\n'
+    )
+    fp1_anchor_ml_dq = (
+        "name:\n"
+        "  &a # pull_request_target\n"
+        '  "safe\n'
+        '  value"\n'
+        "on: push\n"
+    )
+    fp2_tag_block = (
+        "name:\n"
+        "  !!str\n"
+        "  # pull_request_target\n"
+        "  |\n"
+        "  safe line 1\n"
+        "  safe line 2\n"
+        "on: push\n"
+    )
+    fp3_anchor_ml_plain = (
+        "name:\n"
+        "  &a # pull_request_target\n"
+        "  safe\n"
+        "  value\n"
+        "on: push\n"
+    )
+    safe_block_bs_then_comment = (
+        "name: |\n"
+        "  foo\\\n"
+        "# pull_request_target\n"
+        "on: push  # pull_request_target\n"
+    )
+    safe_block_bs_then_inline_comment = (
+        "name: |\n"
+        "  foo\\\n"
+        "on: push  # pull_request_target\n"
+    )
+    safe_unclosed_q_then_doc_marker = (
+        'name: "unclosed\n'
+        "\tcont\n"
+        "---\n"
+        "# pull_request_target\n"
+        'on: "push"\n'
+    )
+    pwn_ff = (
+        "name: a\x0cb\n"
+        "on:\n"
+        '  "pull_request\\x5ftarget":\n'
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      - run: echo ${{ github.event.pull_request.head.sha }}\n"
+    )
+    pwn_u2028 = (
+        "name: a\u2028b\n"
+        "on:\n"
+        '  "pull_request\\x5ftarget":\n'
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      - run: echo ${{ github.event.pull_request.head.sha }}\n"
+    )
+
+    cases: list[tuple[str, str, set[int] | None, set[str]]] = [
+        ("repro_1a_dual", repro_1a_dual, {9, 10, 11, 12, 13, 14, 15, 16}, {"OCG-CI-005"}),
+        ("repro_1a_valid_yaml11", repro_1a_valid_yaml11, {9, 10, 11, 12, 13, 14, 15}, {"OCG-CI-005"}),
+        ("repro_1b_flow_pipe", repro_1b_flow_pipe, None, {"OCG-CI-001", "OCG-CI-005"}),
+        ("repro_1b_flow_pipe_cont", repro_1b_flow_pipe_cont, None, {"OCG-CI-001", "OCG-CI-005"}),
+        ("repro_2a_sq_dual", repro_2a_sq_dual, {9, 10, 11}, {"OCG-CI-005"}),
+        ("repro_2a_sq_valid", repro_2a_sq_valid, {9, 10}, {"OCG-CI-005"}),
+        ("repro_2b_dq_dual", repro_2b_dq_dual, {9, 10, 11}, {"OCG-CI-005"}),
+        ("repro_2b_dq_valid", repro_2b_dq_valid, {9, 10}, {"OCG-CI-005"}),
+        ("fp1_anchor_ml_dq", fp1_anchor_ml_dq, None, set()),
+        ("fp2_tag_block", fp2_tag_block, None, set()),
+        ("fp3_anchor_ml_plain", fp3_anchor_ml_plain, None, set()),
+        ("safe_block_bs_then_comment", safe_block_bs_then_comment, None, set()),
+        ("safe_block_bs_then_inline_comment", safe_block_bs_then_inline_comment, None, set()),
+        ("safe_unclosed_q_then_doc_marker", safe_unclosed_q_then_doc_marker, None, set()),
+        ("pwn_ff", pwn_ff, None, {"OCG-CI-001", "OCG-CI-005"}),
+        ("pwn_u2028", pwn_u2028, None, {"OCG-CI-001", "OCG-CI-005"}),
+    ]
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, wf, allowed, exp_rules in cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD checks for Repro 1A, 1B, 2A, 2B and FP 1..3
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    live_cases: list[tuple[str, str, str, int, set[str]]] = [
+        ("repro_1a_dual", base_prt, repro_1a_dual, 1, {"OCG-CI-005"}),
+        ("repro_1b_flow_pipe", "name: CI\non: push\n", repro_1b_flow_pipe, 1, {"OCG-CI-001", "OCG-CI-005"}),
+        ("repro_2a_sq_dual", base_prt, repro_2a_sq_dual, 1, {"OCG-CI-005"}),
+        ("repro_2b_dq_dual", base_prt, repro_2b_dq_dual, 1, {"OCG-CI-005"}),
+        ("fp1_anchor_ml_dq", "name: CI\non: push\n", fp1_anchor_ml_dq, 0, set()),
+        ("fp2_tag_block", "name: CI\non: push\n", fp2_tag_block, 0, set()),
+        ("fp3_anchor_ml_plain", "name: CI\non: push\n", fp3_anchor_ml_plain, 0, set()),
+    ]
+    for name, base_wf, pr_wf, exp_rc, exp_rules in live_cases:
+        repo = tmp_path / f"repo_t5_r6c_fix_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        got_rules = {f["rule_id"] for f in json.loads(proc.stdout).get("findings", [])}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
+def test_t5_r6c_04_shield_rm_segment_end_of_options_linear_and_edge_cases() -> None:
+    """T5-R6c-04: _match_rm_segment single-pass O(N) right-to-left scan must handle '--' end-of-options cleanly without quadratic DoS."""
+    import time
+
+    from opencopilot import shield
+
+    # Exact semantic edge cases around '--' end-of-options
+    assert shield._match_rm_segment(["rm", "--", "-rf", "/"]) is None
+    assert shield._match_rm_segment(["rm", "-r", "--", "-f", "/"]) is None
+    assert shield._match_rm_segment(["rm", "--", "-rf", "--", "/"]) is None
+    assert shield._match_rm_segment(["rm", "-rf", "--", "/"]) == "rm -rf -- /"
+    assert shield._match_rm_segment(["rm", "--", "rm", "-rf", "/"]) == "rm -rf /"
+    assert shield._match_rm_segment(["rm", "/", "-rf", "--"]) == "rm / -rf --"
+    assert shield._match_rm_segment(["rm", "-rf", "--", "--", "/"]) == "rm -rf -- -- /"
+    assert shield._match_rm_segment(["rm", "rm", "-rf", "/"]) == "rm rm -rf /"
+
+    # Anti-DoS O(N) timing checks (< 0.25s) on '--' bypass patterns that previously took ~37s
+    for label, toks in (
+        ("rm_10k_eoo_rf", ["rm"] * 10000 + ["--", "-rf", "/"]),
+        ("rm_10k_r_eoo_f", ["rm"] * 10000 + ["-r", "--", "-f", "/"]),
+    ):
+        t0 = time.perf_counter()
+        res = shield._match_rm_segment(toks)
+        dt = time.perf_counter() - t0
+        assert res is None and dt < 0.25, f"{label}: res={res!r} dt={dt:.4f}s"
+
+    deep_allow = "[" * 2000 + ",".join(['"rm"'] * 5000 + ['"--"', '"-rf"', '"/"']) + "]" * 2000
+    t0 = time.perf_counter()
+    v_allow = shield.guard_tool_call("bash", deep_allow)
+    dt_allow = time.perf_counter() - t0
+    assert v_allow.safe is True and v_allow.verdict == "allow" and dt_allow < 0.25, f"deep_allow: {v_allow} dt={dt_allow:.4f}s"
+
+    deep_block = "[" * 2000 + ",".join(['"rm"'] * 5000 + ['"-rf"', '"--"', '"/"']) + "]" * 2000
+    t0 = time.perf_counter()
+    v_block = shield.guard_tool_call("bash", deep_block)
+    dt_block = time.perf_counter() - t0
+    assert v_block.safe is False and v_block.verdict == "block" and dt_block < 0.25, f"deep_block: {v_block} dt={dt_block:.4f}s"
+    assert any(m["rule_id"] == "OCS-TOOL-001" for m in v_block.matches)
+
+

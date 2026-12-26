@@ -568,10 +568,13 @@ def _find_bounded_quote_close(text: str, open_pos: int, key_indent: int) -> tupl
         if ch in _YAML_LINE_BREAKS:
             j, _ = _advance_yaml_linebreak(text, j, 1)
             line_start = j
-            while j < n and text[j] == " ":
+            saw_tab = False
+            while j < n and text[j] in (" ", "\t"):
+                if text[j] == "\t":
+                    saw_tab = True
                 j += 1
             indent = j - line_start
-            if j < n and text[j] not in _YAML_LINE_BREAKS:
+            if j < n and text[j] not in _YAML_LINE_BREAKS and not saw_tab:
                 if indent <= key_indent:
                     return None, line_start
                 if indent == 0 and text[j : j + 3] in ("---", "...") and (
@@ -608,9 +611,10 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
     Security invariants:
     - Zero file-wide sticky ``in_quote`` state and zero ``flow_depth`` counter.
-    - Stateless YAML escape decoding runs unconditionally on every non-comment,
-      non-block span so a malformed or plain-scalar quote can never blind later lines.
-    - Indentation-only block-scalar mode only preserves ``#`` inside block bodies.
+    - Stateless YAML escape and ``\\``-continuation decoding run unconditionally
+      on every non-comment span (including block spans) so a malformed,
+      plain-scalar, or false block-scalar entry can never blind later lines.
+    - Indentation-only block-scalar mode only preserves literal ``#`` inside block bodies.
     - Line-local scalar-start tracking + indentation-bounded, ``O(N)``-memoized
       closed-quote lookahead preserves ``#`` inside valid single/multiline quotes.
     """
@@ -671,16 +675,50 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 block_content_indent = None
                 pending_parent_indent = None
                 continue
+            cur_start = i
             k = j
-            while k < n and text[k] not in _YAML_LINE_BREAKS:
-                k += 1
-            lf_line = _emit_decoded(i, k, lf_line, decode_dq=False, decode_sq=False)
-            if k < n:
-                out_chars.append("\n")
-                out_lines.append(lf_line)
-                i, lf_line = _advance_yaml_linebreak(text, k, lf_line)
-            else:
-                i = n
+            while True:
+                while k < n and text[k] not in _YAML_LINE_BREAKS:
+                    k += 1
+                if cur_start < k < n and text[k - 1] == "\\":
+                    bs_count = 0
+                    bs_idx = k - 1
+                    while bs_idx >= cur_start and text[bs_idx] == "\\":
+                        bs_count += 1
+                        bs_idx -= 1
+                    if bs_count % 2 == 1:
+                        next_i, next_lf = _advance_yaml_linebreak(text, k, lf_line)
+                        sp = next_i
+                        while sp < n and text[sp] == " ":
+                            sp += 1
+                        next_indent = sp - next_i
+                        ws_end = sp
+                        while ws_end < n and text[ws_end] in (" ", "\t"):
+                            ws_end += 1
+                        if ws_end < n and text[ws_end] not in _YAML_LINE_BREAKS and text[ws_end] != "#":
+                            lf_line = _emit_decoded(
+                                cur_start, k - 1, lf_line, decode_dq=True, decode_sq=True
+                            )
+                            if next_indent < block_content_indent:
+                                in_block = False
+                                block_parent_indent = -1
+                                block_content_indent = None
+                                pending_parent_indent = None
+                                i, lf_line = ws_end, next_lf
+                                after_bs_cont = True
+                                break
+                            cur_start = ws_end
+                            k = ws_end
+                            lf_line = next_lf
+                            continue
+                lf_line = _emit_decoded(cur_start, k, lf_line, decode_dq=True, decode_sq=True)
+                if k < n:
+                    out_chars.append("\n")
+                    out_lines.append(lf_line)
+                    i, lf_line = _advance_yaml_linebreak(text, k, lf_line)
+                else:
+                    i = n
+                break
             continue
 
         is_bs_cont = after_bs_cont
@@ -943,10 +981,12 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
 
 def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | None:
-    """Primary Layer 1 YAML normalizer using optional LibYAML ``CSafeLoader`` ``yaml.parse()``.
+    """Primary Layer 1 YAML normalizer using optional LibYAML ``CSafeLoader`` ``yaml.scan()``.
 
-    Returns ``None`` if ``CSafeLoader`` is unavailable or parsing fails/exceeds
-    the event budget so ``_normalize_yaml_workflow`` falls back cleanly to the
+    Uses ``ScalarToken`` marks (which start strictly at the scalar token itself,
+    never at preceding ``&anchor``/``!!tag`` properties or intervening comments).
+    Returns ``None`` if ``CSafeLoader`` is unavailable or scanning fails/exceeds
+    the token budget so ``_normalize_yaml_workflow`` falls back cleanly to the
     desync-immune stdlib normalizer.
     """
     yaml_pair = _get_yaml_csafeloader()
@@ -954,32 +994,32 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
         return None
     yaml_mod, csafe_loader = yaml_pair
 
-    # Strip leading UTF-8 BOM before offset table construction and yaml.parse()
+    # Strip leading UTF-8 BOM before offset table construction and yaml.scan()
     # to prevent CSafeLoader's off-by-1 mark.index shift on BOM-prefixed inputs.
     work_text = text.removeprefix("\ufeff")
     s1 = _YAML_FORBIDDEN_CTRL_RE.sub(" ", work_text)
 
-    def _parse_scalar_events(src: str) -> list[Any] | None:
+    def _scan_scalar_tokens(src: str) -> list[Any] | None:
         scalars: list[Any] = []
-        ev_count = 0
+        tok_count = 0
         try:
-            for ev in yaml_mod.parse(src, Loader=csafe_loader):
-                ev_count += 1
-                if ev_count > _YAML_MAX_PARSE_EVENTS:
+            for tok in yaml_mod.scan(src, Loader=csafe_loader):
+                tok_count += 1
+                if tok_count > _YAML_MAX_PARSE_EVENTS:
                     return None
-                if isinstance(ev, yaml_mod.ScalarEvent):
-                    scalars.append(ev)
+                if isinstance(tok, yaml_mod.ScalarToken):
+                    scalars.append(tok)
         except (yaml_mod.YAMLError, RecursionError):
             return None
         return scalars
 
-    events = _parse_scalar_events(s1)
-    if events is not None:
+    tokens = _scan_scalar_tokens(s1)
+    if tokens is not None:
         work_text = s1
     elif _YAML_V12_NON_LF_RE.search(s1):
         s2 = _YAML_V12_NON_LF_RE.sub(" ", s1)
-        events = _parse_scalar_events(s2)
-        if events is None:
+        tokens = _scan_scalar_tokens(s2)
+        if tokens is None:
             return None
         work_text = s2
     else:
@@ -994,12 +1034,12 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
     out_lines: list[int] = []
     work_len = len(work_text)
 
-    for ev in events:
-        val = ev.value
+    for tok in tokens:
+        val = tok.value
         if not val:
             continue
-        si = ev.start_mark.index
-        ei = ev.end_mark.index
+        si = tok.start_mark.index
+        ei = tok.end_mark.index
         if si < 0 or ei < si or ei > work_len:
             return None
         trim_ei = ei
@@ -1012,7 +1052,7 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
             out_chars.append(_YAML_TOKEN_SEP)
             out_lines.extend([start_lf, start_lf, start_lf])
 
-        style = ev.style or ""
+        style = tok.style or ""
         if start_lf == end_lf:
             out_chars.append(val)
             out_lines.extend([start_lf] * len(val))
@@ -1049,7 +1089,7 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
 def _normalize_yaml_workflow(text: str) -> tuple[str, list[int]]:
     """Normalize a GitHub Actions YAML workflow with exact 1-based git LF line mapping.
 
-    Uses optional LibYAML ``CSafeLoader`` ``yaml.parse()`` as Layer 1 and falls
+    Uses optional LibYAML ``CSafeLoader`` ``yaml.scan()`` as Layer 1 and falls
     back cleanly to the desync-immune pure-stdlib normalizer (Layer 2) whenever
     PyYAML/``CSafeLoader`` is absent or raises ``YAMLError`` / ``RecursionError``.
     """

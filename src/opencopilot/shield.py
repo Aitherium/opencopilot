@@ -146,65 +146,41 @@ def _match_rm_segment(tokens: list[str], *, cmd_pos_only: bool = False) -> str |
 
     if not candidate_indices:
         return None
-    last_r = -1
-    last_f = -1
-    last_target = -1
-    for idx_t, tok in enumerate(tokens):
-        clean = _strip_matching_quotes(tok)
-        if clean.startswith("--"):
+    candidate_set = set(candidate_indices)
+    seen_target = False
+    seen_r = False
+    seen_f = False
+    best_i: int | None = None
+
+    for idx in range(len(tokens) - 1, -1, -1):
+        if idx in candidate_set and seen_r and seen_f and seen_target:
+            best_i = idx
+        clean = _strip_matching_quotes(tokens[idx])
+        if clean == "--":
+            seen_r = False
+            seen_f = False
+        elif clean.startswith("--"):
             low = clean.lower()
             if low == "--recursive":
-                last_r = idx_t
+                seen_r = True
             elif low == "--force":
-                last_f = idx_t
+                seen_f = True
         elif clean.startswith("-") and len(clean) > 1:
             flags = clean[1:]
             if "r" in flags or "R" in flags:
-                last_r = idx_t
+                seen_r = True
             if "f" in flags:
-                last_f = idx_t
-        if _DESTRUCTIVE_RM_TARGET_RE.fullmatch(clean):
-            last_target = idx_t
-    max_start = min(last_r, last_f, last_target)
-    if max_start <= 0:
-        return None
+                seen_f = True
+        elif _DESTRUCTIVE_RM_TARGET_RE.fullmatch(clean):
+            seen_target = True
 
-    for i in candidate_indices:
-        if i >= max_start:
-            break
-        has_recursive = False
-        has_force = False
-        end_of_options = False
-        targets: list[str] = []
-        for raw_arg in tokens[i + 1 :]:
-            arg = _strip_matching_quotes(raw_arg)
-            if end_of_options:
-                targets.append(arg)
-            elif arg == "--":
-                end_of_options = True
-            elif arg.lower() == "--recursive":
-                has_recursive = True
-            elif arg.lower() == "--force":
-                has_force = True
-            elif arg.startswith("--"):
-                continue
-            elif arg.startswith("-") and len(arg) > 1:
-                flags = arg[1:]
-                if "r" in flags or "R" in flags:
-                    has_recursive = True
-                if "f" in flags:
-                    has_force = True
-            else:
-                targets.append(arg)
-        if has_recursive and has_force:
-            for target in targets:
-                if _DESTRUCTIVE_RM_TARGET_RE.fullmatch(target):
-                    return " ".join(tokens[i:])[:100]
+    if best_i is not None:
+        return " ".join(tokens[best_i:])[:100]
     return None
 
 
 def _inspect_shell_text_rm(text: str, *, depth: int = 0, cmd_pos_only: bool = False) -> str | None:
-    if not text or depth > 2:
+    if not text or depth > 2 or "-" not in text:
         return None
     for seg in _tokenize_shell_segments(text):
         hit = _match_rm_segment(seg, cmd_pos_only=cmd_pos_only)
@@ -263,12 +239,13 @@ def _inspect_deep_json_text_rm(text: str) -> str | None:
                 decoded = text[i + 1 : j]
             i = raw_end
             if decoded is not None:
-                low = decoded.lower()
-                r_pos = low.find("r")
-                if r_pos != -1 and "m" in low[r_pos + 1 :]:
-                    hit = _inspect_shell_text_rm(decoded)
-                    if hit:
-                        return hit
+                if "-" in decoded:
+                    low = decoded.lower()
+                    r_pos = low.find("r")
+                    if r_pos != -1 and "m" in low[r_pos + 1 :]:
+                        hit = _inspect_shell_text_rm(decoded)
+                        if hit:
+                            return hit
                 if in_flat_arr:
                     if expect_val:
                         arr_tokens.append(decoded)
