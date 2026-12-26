@@ -2691,3 +2691,436 @@ def test_t5_r6d_01_02_multiline_quote_hash_false_block_and_bs_cont_indent_dual_m
         got_rules = {f["rule_id"] for f in json.loads(proc.stdout).get("findings", [])}
         assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
         assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
+def test_guard_t5_r6e_yaml12_lexical_scanner_dual_mode_and_live_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression suite for Round 6e (T5-R6e-01..04) 6-mode YAML 1.2 Layer 2 scanner."""
+    import sys
+
+    import opencopilot.guard as guard_mod
+
+    base_prt = (
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+
+    # T5-R6e-01: 1A DQ/SQ, 1B bypasses + 1C companion FP (plain-scalar continuation starting with quote)
+    repro_1a_dq = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - name: hello\n"
+        + '          "world\n'
+        + '        " #": "echo\n'
+        + '         # ${{ github.event.pull_request.head.sha }}"\n'
+    )
+    repro_1a_sq = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - name: hello\n"
+        + "          'world\n"
+        + "        ' #': 'echo\n"
+        + "         # ${{ github.event.pull_request.head.sha }}'\n"
+    )
+    repro_1b_key = (
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+        "name: hello\n"
+        '  "world\n'
+        '" #": pull_request_target\n'
+    )
+    repro_1c_fp = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+        "      - name: hello\n"
+        '          "world\n'
+        "        # pull_request_target\n"
+        '        " #": ok\n'
+    )
+
+    # T5-R6e-02: multiline quoted scalar in flow collections with dedented key-like line before '#'
+    repro_r6e_02_flow_seq = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - env: [\n"
+        + '          "ok",\n'
+        + '          "echo\n'
+        + "        foo: bar\n"
+        + '        # ${{ github.event.pull_request.head.sha }}"\n'
+        + "        ]\n"
+    )
+    repro_r6e_02_flow_map = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - env: {\n"
+        + '          "k":\n'
+        + '        "echo\n'
+        + "      foo: bar\n"
+        + '      # ${{ github.event.pull_request.head.sha }}"\n'
+        + "        }\n"
+    )
+    repro_r6e_02_flow_sq = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - env: {\n"
+        + "          'k':\n"
+        + "        'echo\n"
+        + "      foo: bar\n"
+        + "      # ${{ github.event.pull_request.head.sha }}'\n"
+        + "        }\n"
+    )
+
+    # T5-R6e-03: 3A ('- |' / '? |' inside FLOW_PLAIN continuation) + 3B companion FPs (inside BLOCK_PLAIN)
+    repro_3a_dash_pipe = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - name: [\n"
+        + "          hello\n"
+        + "          - |\n"
+        + '            , "echo\n'
+        + '             # ${{ github.event.pull_request.head.sha }}"\n'
+        + "        ]\n"
+    )
+    repro_3a_qmark_pipe = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - name: [\n"
+        + "          hello\n"
+        + "          ? |\n"
+        + '            , "echo\n'
+        + '             # ${{ github.event.pull_request.head.sha }}"\n'
+        + "        ]\n"
+    )
+    repro_3b_fp_dash = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+        "      - name: hello\n"
+        "          - |\n"
+        "            # pull_request_target\n"
+    )
+    repro_3b_fp_qmark = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+        "      - name: hello\n"
+        "          ? |\n"
+        "            # pull_request_target\n"
+    )
+
+    # T5-R6e-04: multiline flow collections with leading comma & inline comma after multiline plain scalar
+    repro_r6e_04_leading_comma = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - run: [\n"
+        + "          hello\n"
+        + '          , "echo\n'
+        + '           # ${{ github.event.pull_request.head.sha }}"\n'
+        + "        ]\n"
+    )
+    repro_r6e_04_inline_comma = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - run: [\n"
+        + "          hello\n"
+        + '          world, "echo\n'
+        + '           # ${{ github.event.pull_request.head.sha }}"\n'
+        + "        ]\n"
+    )
+
+    # ADV_E4d: literal backslash in block scalar & plain scalar must NOT join lines into pull_request_target
+    repro_adv_e4d = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+        "      - run: |\n"
+        "          echo pull_request\\\n"
+        "          _target: 1\n"
+        "      - name: pull_request\\\n"
+        "          _target\n"
+    )
+
+    # Same-column next-line block scalars (root col-0 and nested mapping key)
+    repro_same_col_root = (
+        "name:\n"
+        "|\n"
+        "  # pull_request_target\n"
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+    )
+    repro_same_col_nested = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - run:\n"
+        + "        |\n"
+        + "         # ${{ github.event.pull_request.head.sha }}\n"
+    )
+
+    dual_cases: list[tuple[str, str, set[int] | None, set[str]]] = [
+        ("1a_dq", repro_1a_dq, {8, 9, 10, 11, 12}, {"OCG-CI-005"}),
+        ("1a_sq", repro_1a_sq, {8, 9, 10, 11, 12}, {"OCG-CI-005"}),
+        ("1b_key", repro_1b_key, None, {"OCG-CI-001"}),
+        ("1c_fp", repro_1c_fp, None, set()),
+        ("r6e_02_flow_seq", repro_r6e_02_flow_seq, {8, 9, 10, 11, 12, 13, 14}, {"OCG-CI-005"}),
+        ("r6e_02_flow_map", repro_r6e_02_flow_map, {8, 9, 10, 11, 12, 13, 14}, {"OCG-CI-005"}),
+        ("r6e_02_flow_sq", repro_r6e_02_flow_sq, {8, 9, 10, 11, 12, 13, 14}, {"OCG-CI-005"}),
+        ("3a_dash_pipe", repro_3a_dash_pipe, {8, 9, 10, 11, 12, 13, 14}, {"OCG-CI-005"}),
+        ("3a_qmark_pipe", repro_3a_qmark_pipe, {8, 9, 10, 11, 12, 13, 14}, {"OCG-CI-005"}),
+        ("3b_fp_dash", repro_3b_fp_dash, None, set()),
+        ("3b_fp_qmark", repro_3b_fp_qmark, None, set()),
+        ("r6e_04_leading_comma", repro_r6e_04_leading_comma, {8, 9, 10, 11, 12, 13}, {"OCG-CI-005"}),
+        ("r6e_04_inline_comma", repro_r6e_04_inline_comma, {8, 9, 10, 11, 12, 13}, {"OCG-CI-005"}),
+        ("adv_e4d", repro_adv_e4d, None, set()),
+        ("same_col_root", repro_same_col_root, None, {"OCG-CI-001"}),
+        ("same_col_nested", repro_same_col_nested, {8, 9, 10, 11}, {"OCG-CI-005"}),
+    ]
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, wf, allowed, exp_rules in dual_cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD end-to-end verification across all T5-R6e cases
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    live_cases: list[tuple[str, str, str, int, set[str]]] = [
+        ("1a_dq", base_prt, repro_1a_dq, 1, {"OCG-CI-005"}),
+        ("1a_sq", base_prt, repro_1a_sq, 1, {"OCG-CI-005"}),
+        ("1b_key", base_clean, repro_1b_key, 1, {"OCG-CI-001"}),
+        ("1c_fp", base_clean, repro_1c_fp, 0, set()),
+        ("r6e_02_flow_seq", base_prt, repro_r6e_02_flow_seq, 1, {"OCG-CI-005"}),
+        ("r6e_02_flow_map", base_prt, repro_r6e_02_flow_map, 1, {"OCG-CI-005"}),
+        ("3a_dash_pipe", base_prt, repro_3a_dash_pipe, 1, {"OCG-CI-005"}),
+        ("3a_qmark_pipe", base_prt, repro_3a_qmark_pipe, 1, {"OCG-CI-005"}),
+        ("3b_fp_dash", base_clean, repro_3b_fp_dash, 0, set()),
+        ("3b_fp_qmark", base_clean, repro_3b_fp_qmark, 0, set()),
+        ("r6e_04_leading_comma", base_prt, repro_r6e_04_leading_comma, 1, {"OCG-CI-005"}),
+        ("r6e_04_inline_comma", base_prt, repro_r6e_04_inline_comma, 1, {"OCG-CI-005"}),
+        ("adv_e4d", base_clean, repro_adv_e4d, 0, set()),
+        ("same_col_root", base_clean, repro_same_col_root, 1, {"OCG-CI-001"}),
+        ("same_col_nested", base_prt, repro_same_col_nested, 1, {"OCG-CI-005"}),
+    ]
+    for name, base_wf, pr_wf, exp_rc, exp_rules in live_cases:
+        repo = tmp_path / f"repo_t5_r6e_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        got_rules = {f["rule_id"] for f in json.loads(proc.stdout).get("findings", [])}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
+def test_guard_t5_r6e_yaml12_differential_oracle_500_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deterministic 500-case grammar differential test: Layer 2 vs CSafeLoader oracle (FN=0, FP=0)."""
+    import random
+
+    import opencopilot.guard as guard_mod
+
+    rng = random.Random(20261226)
+    orig_loader = guard_mod._get_yaml_csafeloader
+    csafe_pair = orig_loader()
+
+    def _collect_ast_scalars(node: object, acc: list[str]) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                _collect_ast_scalars(k, acc)
+                _collect_ast_scalars(v, acc)
+        elif isinstance(node, list):
+            for item in node:
+                _collect_ast_scalars(item, acc)
+        elif isinstance(node, str):
+            acc.append(node)
+
+    def _gen_workflow(idx: int) -> tuple[str, set[str], bool]:
+        use_v12_tab = rng.random() < 0.25
+        has_prt = rng.random() < 0.45
+        has_head = rng.random() < 0.40
+        exp_rules: set[str] = set()
+        if has_prt:
+            exp_rules.add("OCG-CI-001")
+            if has_head:
+                exp_rules.add("OCG-CI-005")
+
+        lines: list[str] = []
+        if rng.random() < 0.25:
+            lines.append("---")
+
+        # Trigger section (active or decoy comment)
+        if has_prt:
+            trig_style = rng.choice(("plain", "dq_hex", "dq_bs_cont", "sq", "flow", "block_same_col"))
+            if trig_style == "plain":
+                lines.append("on:\n  pull_request_target:")
+            elif trig_style == "dq_hex":
+                lines.append('on:\n  "pull_request\\x5ftarget": {}')
+            elif trig_style == "dq_bs_cont":
+                lines.append('on:\n  - "pull_request_\\\n    target"')
+            elif trig_style == "sq":
+                lines.append("on:\n  'pull_request_target': {}")
+            elif trig_style == "flow":
+                lines.append('on: {"pull_request\\u005ftarget": {}}')
+            else:
+                lines.append("on:\n|\n  pull_request_target")
+        else:
+            lines.append("on: push  # pull_request_target")
+            if rng.random() < 0.5:
+                lines.append("# pull_request_target ${{ github.event.pull_request.head.sha }}")
+
+        lines.append("jobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:")
+        if use_v12_tab:
+            lines.append("      -\trun: echo v12")
+
+        # Decoy constructs (must never trigger FP or desync parser state)
+        decoy_kind = rng.choice(("plain_quote", "plain_dash_pipe", "plain_qmark_pipe", "block_bs", "plain_bs", "anchor_comment"))
+        if decoy_kind == "plain_quote":
+            lines.append('      - name: hello\n          "world\n        # pull_request_target\n        " #": ok')
+        elif decoy_kind == "plain_dash_pipe":
+            lines.append("      - name: hello\n          - |\n            # pull_request_target")
+        elif decoy_kind == "plain_qmark_pipe":
+            lines.append("      - name: hello\n          ? |\n            # pull_request_target")
+        elif decoy_kind == "block_bs":
+            lines.append("      - run: |\n          echo pull_request\\\n          _target: 1")
+        elif decoy_kind == "plain_bs":
+            lines.append("      - name: pull_request\\\n          _target")
+        else:
+            lines.append("      - name: &a !!str\n          # pull_request_target\n          safe_step")
+
+        # Payload step (either active github.event.pull_request.head or benign comment/string)
+        payload = "${{ github.event.pull_request.head.sha }}" if has_head else "safe_value"
+        step_style = rng.choice((
+            "block_pipe",
+            "block_same_col",
+            "dq_hash_multiline",
+            "sq_hash_multiline",
+            "flow_leading_comma",
+            "flow_inline_comma",
+            "flow_map_dedent",
+            "flow_plain_dash_pipe",
+        ))
+        if step_style == "block_pipe":
+            lines.append(f"      - run: |  # ${{{{ github.event.pull_request.head.sha }}}}\n          echo {payload}")
+        elif step_style == "block_same_col":
+            lines.append(f"      - run:\n        |\n         # {payload}")
+        elif step_style == "dq_hash_multiline":
+            lines.append(f'      - run:\n            "echo\n         foo: bar\n         # {payload}"')
+        elif step_style == "sq_hash_multiline":
+            lines.append(f"      - run:\n            'echo\n         foo: bar\n         # {payload}'")
+        elif step_style == "flow_leading_comma":
+            lines.append(f'      - run: [\n          hello\n          , "echo\n           # {payload}"\n        ]')
+        elif step_style == "flow_inline_comma":
+            lines.append(f'      - run: [\n          hello\n          world, "echo\n           # {payload}"\n        ]')
+        elif step_style == "flow_map_dedent":
+            lines.append(f'      - env: {{\n          "k":\n        "echo\n      foo: bar\n      # {payload}"\n        }}')
+        else:
+            lines.append(f'      - name: [\n          hello\n          - |\n            , "echo\n             # {payload}"\n        ]')
+
+        if rng.random() < 0.2:
+            lines.append("# trailing comment pull_request_target ${{ github.event.pull_request.head.ref }}")
+        return "\n".join(lines) + "\n", exp_rules, use_v12_tab
+
+    for idx in range(500):
+        wf, exp_rules, use_v12_tab = _gen_workflow(idx)
+
+        # Unconditional deterministic check in Layer 2 (stdlib_only) and hybrid
+        for mode_name, loader_fn in (("stdlib_only", lambda: None), ("hybrid", orig_loader)):
+            monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"case {idx} ({mode_name}): len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, None)}
+            assert got == exp_rules, f"case {idx} ({mode_name}): got={got} exp={exp_rules}\n{wf}"
+
+        # Differential ground-truth oracle check against yaml.CSafeLoader when available
+        if csafe_pair is not None:
+            yaml_mod, csafe_loader = csafe_pair
+            oracle_src = wf.replace("-\t", "- ") if use_v12_tab else wf
+            parsed = yaml_mod.load(oracle_src, Loader=csafe_loader)
+            scalars: list[str] = []
+            _collect_ast_scalars(parsed, scalars)
+            joined = "\n\x01\n".join(scalars)
+            oracle_rules: set[str] = set()
+            if guard_mod._GHA_PRT_RE.search(joined):
+                oracle_rules.add("OCG-CI-001")
+                if guard_mod._GHA_PR_HEAD_RE.search(joined):
+                    oracle_rules.add("OCG-CI-005")
+            assert oracle_rules == exp_rules, f"case {idx} oracle mismatch: oracle={oracle_rules} exp={exp_rules}\n{wf}"
+
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+
+def test_guard_t5_r6e_yaml12_pathological_anti_dos_linear_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pathological O(N) anti-DoS timing checks (< 0.5s) for Layer 2 and hybrid modes."""
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    stress_cases: list[tuple[str, str, set[str]]] = [
+        ("deep_10k_brackets", "[" * 10_000 + '"pull_request\\x5ftarget"' + "]" * 10_000, {"OCG-CI-001"}),
+        ("deep_25k_nested_flow", "{[" * 12_500 + '"a":1' + "]}" * 12_500, set()),
+        ("dos_25k_unclosed_hash", 'a: "unclosed\n' + "  # comment\n" * 25_000, set()),
+        ("dos_25k_many_unclosed", 'a: "x\n' * 25_000, set()),
+        ("dos_50kb_escapes", 'a: "' + "\\x41" * 12_500 + '"\n', set()),
+        ("dos_25k_backslashes", 'a: "' + "\\\\" * 12_500 + '"\n', set()),
+    ]
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+    for mode_name, loader_fn in (("stdlib_only", lambda: None), ("hybrid", orig_loader)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, payload, exp_rules in stress_cases:
+            t0 = time.perf_counter()
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(payload)
+            dt = time.perf_counter() - t0
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            assert dt < 0.5, f"{mode_name}/{name}: took {dt:.4f}s (budget < 0.5s)"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", payload, None)}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)

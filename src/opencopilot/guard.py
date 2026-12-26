@@ -372,7 +372,12 @@ _YAML_SIMPLE_ESCAPES: dict[str, str] = {
 }
 _YAML_LINE_BREAKS = frozenset("\n\r\x85\u2028\u2029")
 _YAML_NODE_PROP_STOPS = frozenset(" \t,[]{}\n\r\x85\u2028\u2029")
-_YAML_QUOTE_CLOSER_AFTER = frozenset(" \t,]}:\n\r\x85\u2028\u2029")
+_YAML_FLOW_INDICATORS = frozenset(",[]{}")
+_YAML_EOL_RE = re.compile(r"[\n\r\x85\u2028\u2029]")
+_YAML_DQ_STOP_RE = re.compile(r'["\\\n\r\x85\u2028\u2029]')
+_YAML_SQ_STOP_RE = re.compile(r"['\n\r\x85\u2028\u2029]")
+_YAML_FLOW_PLAIN_STOP_RE = re.compile(r"[,:\[\]{}#\n\r\x85\u2028\u2029]")
+_YAML_BLOCK_PLAIN_STOP_RE = re.compile(r"[:#\n\r\x85\u2028\u2029]")
 _YAML_FORBIDDEN_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f]")
 _YAML_V12_NON_LF_RE = re.compile(r"[\x85\u2028\u2029]")
 _YAML_MAX_PARSE_EVENTS = 250_000
@@ -518,99 +523,90 @@ def _decode_yaml_escapes_stateless(
     return "".join(out_chars), out_lines, lf_line
 
 
-def _is_valid_quote_closer(text: str, pos: int, n: int) -> bool:
-    """Return True if a quote at ``pos`` is followed by a valid YAML post-quote delimiter."""
+def _is_doc_marker_at(text: str, pos: int, n: int) -> bool:
+    """Return True if ``text[pos:]`` begins with a YAML document marker (``---`` / ``...``)."""
+    if pos + 3 > n:
+        return False
+    c0 = text[pos]
+    if c0 != "-" and c0 != ".":
+        return False
+    marker = text[pos : pos + 3]
+    if marker != "---" and marker != "...":
+        return False
+    return pos + 3 == n or text[pos + 3] in (" ", "\t") or text[pos + 3] in _YAML_LINE_BREAKS
+
+
+def _is_valid_yaml_quote_closer(text: str, pos: int, n: int, flow_depth: int) -> bool:
+    """Return True if a quote at ``pos`` is followed by a valid YAML 1.2 post-quote delimiter."""
     after = pos + 1
     if after == n:
         return True
     ch = text[after]
-    if ch not in _YAML_QUOTE_CLOSER_AFTER:
+    if ch == "\n" or ch in _YAML_LINE_BREAKS:
+        return True
+    if flow_depth > 0:
+        if ch in (",", "]", "}", ":"):
+            return True
+        if ch in (" ", "\t"):
+            k = after + 1
+            while k < n and text[k] in (" ", "\t"):
+                k += 1
+            return k == n or text[k] in _YAML_LINE_BREAKS or text[k] in ("#", ",", "]", "}", ":")
         return False
+    if ch == ":":
+        return after + 1 == n or text[after + 1] in (" ", "\t") or text[after + 1] in _YAML_LINE_BREAKS
     if ch in (" ", "\t"):
         k = after + 1
         while k < n and text[k] in (" ", "\t"):
             k += 1
-        return k == n or text[k] in _YAML_LINE_BREAKS or text[k] in ("#", ",", "]", "}", ":")
-    return True
-
-
-def _quote_continuation_aborts(
-    text: str,
-    n: int,
-    line_start: int,
-    content_pos: int,
-    saw_tab: bool,
-    key_indent: int,
-    allow_entry_continuation: bool,
-) -> bool:
-    """Return True if a continuation line at ``content_pos`` must abort quote lookahead."""
-    if content_pos >= n or text[content_pos] in _YAML_LINE_BREAKS:
-        return False
-    indent = content_pos - line_start
-    if (
-        indent == 0
-        and text[content_pos : content_pos + 3] in ("---", "...")
-        and (
-            content_pos + 3 == n
-            or text[content_pos + 3] in (" ", "\t")
-            or text[content_pos + 3] in _YAML_LINE_BREAKS
-        )
-    ):
-        return True
-    if (
-        not allow_entry_continuation
-        and not saw_tab
-        and indent <= key_indent
-        and text[content_pos] != "#"
-    ):
-        line_end_j = content_pos
-        while line_end_j < n and text[line_end_j] not in _YAML_LINE_BREAKS:
-            line_end_j += 1
-        if _line_starts_new_entry(text, content_pos, line_end_j):
+        if k == n or text[k] in _YAML_LINE_BREAKS or text[k] == "#":
             return True
+        if text[k] == ":":
+            return k + 1 == n or text[k + 1] in (" ", "\t") or text[k + 1] in _YAML_LINE_BREAKS
+        return False
     return False
 
 
-def _find_bounded_quote_close(
+def _scan_quoted_scalar_end(
     text: str,
     open_pos: int,
-    key_indent: int,
-    *,
-    allow_entry_continuation: bool = False,
+    n: int,
+    flow_depth: int,
 ) -> tuple[int | None, int]:
-    """Locate a valid matching closing quote without leaking state across unrelated lines.
+    """Locate the matching closing quote of a YAML 1.2 quoted scalar starting at ``open_pos``.
 
-    Enforces unconditional column-0 ``---``/``...`` document-marker boundaries,
-    strict YAML post-quote delimiter validation, and (outside explicit
-    scalar-value positions) new-entry boundaries at ``indent <= key_indent``.
-    Returns ``(close_pos_or_None, scanned_to)`` for ``O(N)`` caller memoization.
+    Stops unconditionally at column-0 ``---``/``...`` document markers or EOF,
+    validates YAML 1.2 post-quote delimiters, and returns
+    ``(close_pos_or_None, scanned_to)`` for strictly ``O(N)`` caller memoization.
     """
-    n = len(text)
     q = text[open_pos]
+    stop_search = _YAML_DQ_STOP_RE.search if q == '"' else _YAML_SQ_STOP_RE.search
     j = open_pos + 1
-
     while j < n:
+        m = stop_search(text, j)
+        if m is None:
+            return None, n
+        j = m.start()
         ch = text[j]
         if q == '"':
-            if ch == "\\" and j + 1 < n:
+            if ch == "\\":
+                if j + 1 >= n:
+                    return None, n
                 nxt = text[j + 1]
+                if nxt == "\n":
+                    j += 2
+                    if j < n and (text[j] == "-" or text[j] == ".") and _is_doc_marker_at(text, j, n):
+                        return None, j
+                    continue
                 if nxt in _YAML_LINE_BREAKS:
                     j, _ = _advance_yaml_linebreak(text, j + 1, 1)
-                    line_start = j
-                    saw_tab = False
-                    while j < n and text[j] in (" ", "\t"):
-                        if text[j] == "\t":
-                            saw_tab = True
-                        j += 1
-                    if _quote_continuation_aborts(
-                        text, n, line_start, j, saw_tab, key_indent, allow_entry_continuation
-                    ):
-                        return None, line_start
+                    if j < n and (text[j] == "-" or text[j] == ".") and _is_doc_marker_at(text, j, n):
+                        return None, j
                     continue
                 j += 2
                 continue
             if ch == '"':
-                if _is_valid_quote_closer(text, j, n):
+                if _is_valid_yaml_quote_closer(text, j, n, flow_depth):
                     return j, j + 1
                 return None, j
         else:
@@ -618,472 +614,610 @@ def _find_bounded_quote_close(
                 if j + 1 < n and text[j + 1] == "'":
                     j += 2
                     continue
-                if _is_valid_quote_closer(text, j, n):
+                if _is_valid_yaml_quote_closer(text, j, n, flow_depth):
                     return j, j + 1
                 return None, j
-        if ch in _YAML_LINE_BREAKS:
+        if ch == "\n":
+            j += 1
+        else:
             j, _ = _advance_yaml_linebreak(text, j, 1)
-            line_start = j
-            saw_tab = False
-            while j < n and text[j] in (" ", "\t"):
-                if text[j] == "\t":
-                    saw_tab = True
-                j += 1
-            if _quote_continuation_aborts(
-                text, n, line_start, j, saw_tab, key_indent, allow_entry_continuation
-            ):
-                return None, line_start
-            continue
-        j += 1
+        if j < n and (text[j] == "-" or text[j] == ".") and _is_doc_marker_at(text, j, n):
+            return None, j
     return None, n
 
 
-def _line_starts_new_entry(text: str, start: int, end: int) -> bool:
-    """Return True if ``text[start:end]`` begins a new mapping key, sequence item, or doc marker."""
-    if start >= end:
-        return False
-    first = text[start]
-    if first in ("-", "?") and (start + 1 == end or text[start + 1] in (" ", "\t")):
-        return True
-    if text[start : start + 3] in ("---", "...") and (start + 3 == end or text[start + 3] in (" ", "\t")):
-        return True
-    prev_ch = ""
-    for k in range(start, end):
-        c = text[k]
-        if c == "#" and (k == start or prev_ch in (" ", "\t")):
-            return False
-        if c == ":" and (k + 1 == end or text[k + 1] in (" ", "\t")):
-            return True
-        prev_ch = c
-    return False
-
-
 def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
-    """Desync-immune, zero-dependency YAML normalizer with exact 1-based git LF line mapping.
+    """Spec-faithful, strictly O(N), zero-dependency YAML 1.2 lexical scanner.
 
-    Security invariants:
-    - Zero file-wide sticky ``in_quote`` state and zero ``flow_depth`` counter.
-    - Stateless YAML escape and ``\\``-continuation decoding run unconditionally
-      on every non-comment span (including block spans) so a malformed,
-      plain-scalar, or false block-scalar entry can never blind later lines.
-    - Indentation-only block-scalar mode only preserves literal ``#`` inside block bodies.
-    - Line-local scalar-start tracking + indentation-bounded, ``O(N)``-memoized
-      closed-quote lookahead preserves ``#`` inside valid single/multiline quotes.
+    Implements the 6 mutually exclusive YAML 1.2 lexical modes:
+    - EXPECT_TOKEN (indicators, properties &anchor/*alias/!tag, directives, comments)
+    - DOUBLE_QUOTED ("...", O(N)-memoized closer validation, full YAML 1.2 escapes)
+    - SINGLE_QUOTED ('...', O(N)-memoized closer validation, '' unescaping)
+    - BLOCK_SCALAR (| / >, only when flow_depth == 0 in EXPECT_TOKEN, literal body)
+    - BLOCK_PLAIN (flow_depth == 0 plain scalar with exact YAML 1.2 parent-indent continuation)
+    - FLOW_PLAIN (flow_depth > 0 plain scalar terminated only by flow indicators/:/#/doc-markers)
+
+    Emits decoded scalar tokens separated by ``"\\n\\x01\\n"`` with exact 1-based
+    git LF line tracking (identical contract to Layer 1 CSafeLoader).
     """
     text = text.removeprefix("\ufeff")
+    n = len(text)
     out_chars: list[str] = []
     out_lines: list[int] = []
-    n = len(text)
+    append_ch = out_chars.append
+    extend_ln = out_lines.extend
+
     i = 0
     lf_line = 1
+    line_start = 0
+    line_sp_indent = 0
+    line_has_tab = False
+    at_line_indent = True
 
-    in_block = False
-    block_parent_indent = -1
-    block_content_indent: int | None = None
+    flow_depth = 0
     pending_parent_indent: int | None = None
-    prev_line_ended_flow_sep = False
-    last_key_indent = -1
-    after_bs_cont = False
+    line_key_col: int | None = None
+    prev_was_json_like = False
+    at_doc_start = True
     no_close_until: dict[str, int] = {'"': -1, "'": -1}
 
-    def _emit_decoded(start: int, end: int, cur_lf: int, *, decode_dq: bool, decode_sq: bool) -> int:
-        if start >= end:
-            return cur_lf
-        chunk, chunk_lines, next_lf = _decode_yaml_escapes_stateless(
-            text, start, end, cur_lf, decode_dq=decode_dq, decode_sq=decode_sq
-        )
-        if chunk:
-            out_chars.append(chunk)
-            out_lines.extend(chunk_lines)
-        return next_lf
+    eol_search = _YAML_EOL_RE.search
+    flow_plain_search = _YAML_FLOW_PLAIN_STOP_RE.search
+    block_plain_search = _YAML_BLOCK_PLAIN_STOP_RE.search
 
     while i < n:
-        if in_block:
-            j = i
-            while j < n and text[j] == " ":
-                j += 1
-            indent = j - i
-            if j == n or text[j] in _YAML_LINE_BREAKS:
-                if indent:
-                    out_chars.append(text[i:j])
-                    out_lines.extend([lf_line] * indent)
-                if j < n:
-                    out_chars.append("\n")
-                    out_lines.append(lf_line)
-                    i, lf_line = _advance_yaml_linebreak(text, j, lf_line)
-                else:
-                    i = n
-                continue
-            exited = False
-            if block_content_indent is None:
-                if indent <= block_parent_indent:
-                    exited = True
-                else:
-                    block_content_indent = indent
-            elif indent < block_content_indent:
-                exited = True
-            if exited:
-                in_block = False
-                block_parent_indent = -1
-                block_content_indent = None
-                pending_parent_indent = None
-                prev_line_ended_flow_sep = False
-                continue
-            cur_start = i
-            k = j
-            while True:
-                while k < n and text[k] not in _YAML_LINE_BREAKS:
-                    k += 1
-                if cur_start < k < n and text[k - 1] == "\\":
-                    bs_count = 0
-                    bs_idx = k - 1
-                    while bs_idx >= cur_start and text[bs_idx] == "\\":
-                        bs_count += 1
-                        bs_idx -= 1
-                    if bs_count % 2 == 1:
-                        next_i, next_lf = _advance_yaml_linebreak(text, k, lf_line)
-                        sp = next_i
-                        while sp < n and text[sp] == " ":
-                            sp += 1
-                        next_indent = sp - next_i
-                        ws_end = sp
-                        while ws_end < n and text[ws_end] in (" ", "\t"):
-                            ws_end += 1
-                        if ws_end < n and text[ws_end] not in _YAML_LINE_BREAKS and text[ws_end] != "#":
-                            lf_line = _emit_decoded(
-                                cur_start, k - 1, lf_line, decode_dq=True, decode_sq=True
-                            )
-                            if next_indent < block_content_indent:
-                                in_block = False
-                                block_parent_indent = -1
-                                block_content_indent = None
-                                pending_parent_indent = None
-                                prev_line_ended_flow_sep = False
-                                i, lf_line = next_i, next_lf
-                                after_bs_cont = True
-                                break
-                            cur_start = ws_end
-                            k = ws_end
-                            lf_line = next_lf
-                            continue
-                lf_line = _emit_decoded(cur_start, k, lf_line, decode_dq=True, decode_sq=True)
-                if k < n:
-                    out_chars.append("\n")
-                    out_lines.append(lf_line)
-                    i, lf_line = _advance_yaml_linebreak(text, k, lf_line)
-                else:
-                    i = n
+        # ── EXPECT_TOKEN mode ────────────────────────────────────────────────
+        if at_line_indent:
+            sp = i
+            while sp < n and text[sp] == " ":
+                sp += 1
+            line_sp_indent = sp - line_start
+            ws = sp
+            while ws < n and text[ws] in (" ", "\t"):
+                ws += 1
+            line_has_tab = ws > sp
+            i = ws
+            at_line_indent = False
+            if i >= n:
                 break
+
+        ch = text[i]
+
+        # Line break in EXPECT_TOKEN
+        if ch == "\n":
+            i += 1
+            lf_line += 1
+            line_start = i
+            at_line_indent = True
+            if flow_depth == 0:
+                line_key_col = None
+            continue
+        if ch in _YAML_LINE_BREAKS:
+            i, lf_line = _advance_yaml_linebreak(text, i, lf_line)
+            line_start = i
+            at_line_indent = True
+            if flow_depth == 0:
+                line_key_col = None
             continue
 
-        is_bs_cont = after_bs_cont
-        after_bs_cont = False
-
-        line_end = i
-        while line_end < n and text[line_end] not in _YAML_LINE_BREAKS:
-            line_end += 1
-
-        p = i
-        while p < line_end and text[p] == " ":
-            p += 1
-        line_indent = p - i
-        if is_bs_cont:
-            while p < line_end and text[p] in (" ", "\t"):
-                p += 1
-
-        if p == line_end:
-            if line_indent and not is_bs_cont:
-                out_chars.append(text[i:p])
-                out_lines.extend([lf_line] * line_indent)
-            if line_end < n:
-                out_chars.append("\n")
-                out_lines.append(lf_line)
-                i, lf_line = _advance_yaml_linebreak(text, line_end, lf_line)
-            else:
-                i = n
+        # Horizontal whitespace in EXPECT_TOKEN
+        if ch == " " or ch == "\t":
+            i += 1
             continue
 
-        if text[p] == "#":
-            if line_end < n:
-                out_chars.append("\n")
-                out_lines.append(lf_line)
-                i, lf_line = _advance_yaml_linebreak(text, line_end, lf_line)
-            else:
-                i = n
+        # Comment in EXPECT_TOKEN
+        if ch == "#":
+            m = eol_search(text, i + 1)
+            i = n if m is None else m.start()
             continue
 
-        if not is_bs_cont and out_chars and line_indent <= last_key_indent and _line_starts_new_entry(text, p, line_end):
-            out_chars.append("\x01")
-            out_lines.append(lf_line)
+        col = i - line_start
 
-        if line_indent and not is_bs_cont:
-            out_chars.append(text[i:p])
-            out_lines.extend([lf_line] * line_indent)
+        # Document markers (--- / ...) at column 0
+        if col == 0 and (ch == "-" or ch == ".") and _is_doc_marker_at(text, i, n):
+            i += 3
+            flow_depth = 0
+            pending_parent_indent = None
+            line_key_col = None
+            prev_was_json_like = False
+            at_doc_start = True
+            continue
 
-        line_start = i
-        cur = p
-        seg_start = p
-        at_scalar_start = True
-        saw_flow_opener = False
-        prev_was_json_like = False
-        entry_indent = line_indent
-        seq_dash_indent: int | None = None
-        first_after_dash_col: int | None = None
-        after_seq_dash = False
-        line_has_token = False
-        line_seen_map_colon = False
-        line_ended_with_container = False
-        line_ended_with_flow_sep = False
-        prev_ch = " " if line_indent > 0 else "\n"
-        entered_block = False
+        # YAML directives (%YAML, %TAG) at column 0 in block context before/between docs
+        if col == 0 and flow_depth == 0 and ch == "%" and at_doc_start:
+            m = eol_search(text, i + 1)
+            i = n if m is None else m.start()
+            continue
 
+        # In block context at the start of a new line, dedenting to/past pending_parent_indent
+        # closes the pending block container (except block scalar '|' / '>' at col == parent,
+        # '-' handled below, or YAML 1.2 tab separation after s-indent(n)).
         if (
-            not is_bs_cont
-            and line_indent == 0
-            and text[cur : cur + 3] in ("---", "...")
-            and (cur + 3 == line_end or text[cur + 3] in (" ", "\t"))
+            flow_depth == 0
+            and line_key_col is None
+            and pending_parent_indent is not None
+            and not (
+                col > pending_parent_indent
+                or (col == pending_parent_indent and ch in ("|", ">"))
+                or (line_sp_indent == pending_parent_indent and line_has_tab)
+            )
         ):
             pending_parent_indent = None
-            prev_line_ended_flow_sep = False
-            last_key_indent = -1
-            if out_chars:
-                out_chars.append("\x01")
-                out_lines.append(lf_line)
-            cur += 3
-            prev_ch = text[cur - 1]
-            at_scalar_start = True
 
-        while cur < line_end:
-            ch = text[cur]
-            if ch == "#" and (cur == p or prev_ch in (" ", "\t")):
-                lf_line = _emit_decoded(seg_start, cur, lf_line, decode_dq=True, decode_sq=True)
-                seg_start = line_end
-                break
-            if ch in ("&", "!") and at_scalar_start:
-                if after_seq_dash:
-                    if first_after_dash_col is None:
-                        first_after_dash_col = cur - line_start
-                    after_seq_dash = False
-                k = cur + 1
-                while k < line_end and text[k] not in _YAML_NODE_PROP_STOPS:
-                    k += 1
-                prev_ch = text[k - 1]
-                cur = k
-                prev_was_json_like = False
-                continue
-            if (
-                ch in ("|", ">")
-                and at_scalar_start
-                and not saw_flow_opener
-                and (
-                    line_seen_map_colon
-                    or seq_dash_indent is not None
-                    or line_ended_with_container
-                    or (
-                        not line_has_token
-                        and pending_parent_indent is not None
-                        and line_indent > pending_parent_indent
-                    )
-                    or (not out_chars and line_indent == 0)
-                )
-            ):
-                hdr = _parse_yaml_block_header(text, cur)
-                if hdr is not None:
-                    explicit_indent, emit_end, hdr_line_end = hdr
-                    lf_line = _emit_decoded(seg_start, emit_end, lf_line, decode_dq=True, decode_sq=True)
-                    if not line_has_token and pending_parent_indent is not None and line_indent > pending_parent_indent:
-                        block_parent_indent = pending_parent_indent
-                    elif seq_dash_indent is not None and not line_seen_map_colon:
-                        block_parent_indent = seq_dash_indent
-                    else:
-                        block_parent_indent = entry_indent
-                    block_content_indent = (
-                        block_parent_indent + explicit_indent if explicit_indent is not None else None
-                    )
-                    pending_parent_indent = None
-                    prev_line_ended_flow_sep = False
-                    if hdr_line_end < n:
-                        out_chars.append("\n")
-                        out_lines.append(lf_line)
-                        i, lf_line = _advance_yaml_linebreak(text, hdr_line_end, lf_line)
-                        in_block = True
-                    else:
-                        i = n
-                    entered_block = True
-                    break
-            if ch in ('"', "'") and at_scalar_start:
-                if after_seq_dash:
-                    if first_after_dash_col is None:
-                        first_after_dash_col = cur - line_start
-                    after_seq_dash = False
-                is_pending_next_line = (
-                    not line_has_token
-                    and pending_parent_indent is not None
-                    and line_indent > pending_parent_indent
-                )
-                if is_pending_next_line:
-                    q_parent_indent = pending_parent_indent
-                elif seq_dash_indent is not None and not line_seen_map_colon:
-                    q_parent_indent = seq_dash_indent
-                else:
-                    q_parent_indent = entry_indent
-                allow_entry_cont = (
-                    saw_flow_opener
-                    or line_seen_map_colon
-                    or seq_dash_indent is not None
-                    or is_pending_next_line
-                    or (not line_has_token and prev_line_ended_flow_sep)
-                )
-                close_pos: int | None = None
-                if cur >= no_close_until[ch]:
-                    close_pos, scanned_to = _find_bounded_quote_close(
-                        text,
-                        cur,
-                        q_parent_indent,
-                        allow_entry_continuation=allow_entry_cont,
-                    )
-                    if close_pos is None and scanned_to > no_close_until[ch]:
-                        no_close_until[ch] = scanned_to
-                if close_pos is not None:
-                    lf_line = _emit_decoded(seg_start, cur, lf_line, decode_dq=True, decode_sq=True)
-                    lf_line = _emit_decoded(
-                        cur,
-                        close_pos + 1,
-                        lf_line,
-                        decode_dq=(ch == '"'),
-                        decode_sq=(ch == "'"),
-                    )
-                    cur = close_pos + 1
-                    if cur > line_end:
-                        line_end = cur
-                        while line_end < n and text[line_end] not in _YAML_LINE_BREAKS:
-                            line_end += 1
-                    seg_start = cur
-                    at_scalar_start = False
-                    prev_was_json_like = True
-                    prev_ch = ch
-                    line_has_token = True
-                    line_ended_with_container = False
-                    line_ended_with_flow_sep = False
-                    continue
-                at_scalar_start = False
-                prev_was_json_like = False
-                line_has_token = True
-                line_ended_with_container = False
-                line_ended_with_flow_sep = False
-                prev_ch = ch
-                cur += 1
-                continue
-            if ch in (" ", "\t"):
-                prev_ch = ch
-                cur += 1
-                continue
-            next_is_sep = cur + 1 == line_end or text[cur + 1] in (" ", "\t")
-            if ch in ("[", "{") and (at_scalar_start or saw_flow_opener):
-                saw_flow_opener = True
-                at_scalar_start = True
-                after_seq_dash = False
-                line_has_token = True
-                line_ended_with_container = False
-                line_ended_with_flow_sep = True
-                prev_was_json_like = False
-            elif ch in ("]", "}") and saw_flow_opener:
-                at_scalar_start = False
-                prev_was_json_like = True
-                line_has_token = True
-                line_ended_with_container = False
-                line_ended_with_flow_sep = False
-            elif ch == "," and (saw_flow_opener or prev_was_json_like):
-                saw_flow_opener = True
-                at_scalar_start = True
-                prev_was_json_like = False
-                line_has_token = True
-                line_ended_with_container = False
-                line_ended_with_flow_sep = True
-            elif ch == "-" and not saw_flow_opener and (not line_has_token or after_seq_dash) and next_is_sep:
-                col = cur - line_start
-                seq_dash_indent = col
-                entry_indent = col
-                first_after_dash_col = None
-                after_seq_dash = True
-                line_has_token = True
-                line_ended_with_container = True
-                line_ended_with_flow_sep = False
-                at_scalar_start = True
-                prev_was_json_like = False
-            elif ch == "?" and not saw_flow_opener and (not line_has_token or after_seq_dash) and next_is_sep:
-                if after_seq_dash:
-                    first_after_dash_col = cur - line_start
-                    after_seq_dash = False
-                line_has_token = True
-                line_ended_with_container = True
-                line_ended_with_flow_sep = False
-                at_scalar_start = True
-                prev_was_json_like = False
-            elif ch == ":" and (
-                next_is_sep
-                or prev_was_json_like
-                or (saw_flow_opener and cur + 1 < line_end and text[cur + 1] in ",[]{}")
-            ):
-                if not saw_flow_opener:
-                    if first_after_dash_col is not None:
-                        entry_indent = first_after_dash_col
-                    line_seen_map_colon = True
-                    line_ended_with_container = True
-                    last_key_indent = entry_indent
-                after_seq_dash = False
-                line_has_token = True
-                line_ended_with_flow_sep = False
-                at_scalar_start = True
-                prev_was_json_like = False
-            else:
-                if after_seq_dash:
-                    first_after_dash_col = cur - line_start
-                    after_seq_dash = False
-                line_has_token = True
-                line_ended_with_container = False
-                line_ended_with_flow_sep = False
-                at_scalar_start = False
-                prev_was_json_like = False
-            prev_ch = ch
-            cur += 1
-
-        if entered_block:
+        # Flow collection openers
+        if ch == "[" or ch == "{":
+            if flow_depth == 0 and line_key_col is None:
+                line_key_col = col
+            flow_depth += 1
+            prev_was_json_like = False
+            at_doc_start = False
+            i += 1
             continue
 
-        if seg_start < line_end < n and text[line_end - 1] == "\\":
-            bs_count = 0
-            bs_idx = line_end - 1
-            while bs_idx >= seg_start and text[bs_idx] == "\\":
-                bs_count += 1
-                bs_idx -= 1
-            if bs_count % 2 == 1:
-                next_i, next_lf = _advance_yaml_linebreak(text, line_end, lf_line)
-                ws_end = next_i
-                while ws_end < n and text[ws_end] in (" ", "\t"):
-                    ws_end += 1
-                if ws_end < n and text[ws_end] not in _YAML_LINE_BREAKS and text[ws_end] != "#":
-                    lf_line = _emit_decoded(seg_start, line_end - 1, lf_line, decode_dq=True, decode_sq=True)
-                    pending_parent_indent = None
-                    prev_line_ended_flow_sep = False
-                    i, lf_line = next_i, next_lf
-                    after_bs_cont = True
-                    continue
+        # Flow collection closers (only when inside a flow collection)
+        if (ch == "]" or ch == "}") and flow_depth > 0:
+            flow_depth -= 1
+            prev_was_json_like = True
+            at_doc_start = False
+            if flow_depth == 0:
+                pending_parent_indent = None
+            i += 1
+            continue
 
-        if seg_start < line_end:
-            lf_line = _emit_decoded(seg_start, line_end, lf_line, decode_dq=True, decode_sq=True)
-        if line_ended_with_container:
-            pending_parent_indent = entry_indent
-        elif line_has_token:
-            pending_parent_indent = None
-        if line_has_token:
-            prev_line_ended_flow_sep = line_ended_with_flow_sep
-        if line_end < n:
-            out_chars.append("\n")
-            out_lines.append(lf_line)
-            i, lf_line = _advance_yaml_linebreak(text, line_end, lf_line)
+        # Flow entry separator
+        if ch == "," and flow_depth > 0:
+            prev_was_json_like = False
+            at_doc_start = False
+            i += 1
+            continue
+
+        # Block sequence entry '-' (block context only)
+        if ch == "-" and flow_depth == 0 and (
+            i + 1 == n or text[i + 1] in (" ", "\t") or text[i + 1] in _YAML_LINE_BREAKS
+        ):
+            pending_parent_indent = col
+            line_key_col = None
+            prev_was_json_like = False
+            at_doc_start = False
+            i += 1
+            continue
+
+        # Explicit mapping key '?'
+        if ch == "?" and (
+            i + 1 == n
+            or text[i + 1] in (" ", "\t")
+            or text[i + 1] in _YAML_LINE_BREAKS
+            or (flow_depth > 0 and text[i + 1] in _YAML_FLOW_INDICATORS)
+        ):
+            if flow_depth == 0:
+                pending_parent_indent = col
+                line_key_col = None
+            prev_was_json_like = False
+            at_doc_start = False
+            i += 1
+            continue
+
+        # Mapping value indicator ':'
+        if ch == ":" and (
+            (flow_depth > 0 and prev_was_json_like)
+            or i + 1 == n
+            or text[i + 1] in (" ", "\t")
+            or text[i + 1] in _YAML_LINE_BREAKS
+            or (flow_depth > 0 and text[i + 1] in _YAML_FLOW_INDICATORS)
+        ):
+            if flow_depth == 0:
+                pending_parent_indent = line_key_col if line_key_col is not None else col
+                line_key_col = None
+            prev_was_json_like = False
+            at_doc_start = False
+            i += 1
+            continue
+
+        # Node properties: &anchor, *alias, !tag / !<verbatim>
+        if ch == "&":
+            if flow_depth == 0 and line_key_col is None:
+                line_key_col = col
+            k = i + 1
+            while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
+                k += 1
+            prev_was_json_like = False
+            i = k
+            continue
+
+        if ch == "*":
+            if flow_depth == 0 and line_key_col is None:
+                line_key_col = col
+            k = i + 1
+            while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
+                k += 1
+            if flow_depth == 0:
+                pending_parent_indent = None
+            prev_was_json_like = False
+            at_doc_start = False
+            i = k
+            continue
+
+        if ch == "!":
+            if flow_depth == 0 and line_key_col is None:
+                line_key_col = col
+            if i + 1 < n and text[i + 1] == "<":
+                k = i + 2
+                while k < n and text[k] != ">" and text[k] not in _YAML_LINE_BREAKS:
+                    k += 1
+                if k < n and text[k] == ">":
+                    k += 1
+            else:
+                k = i + 1
+                while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
+                    k += 1
+            prev_was_json_like = False
+            i = k
+            continue
+
+        # ── BLOCK_SCALAR mode (| / >) ────────────────────────────────────────
+        if (
+            (ch == "|" or ch == ">")
+            and flow_depth == 0
+            and (pending_parent_indent is not None or at_doc_start)
+        ):
+            hdr = _parse_yaml_block_header(text, i)
+            if hdr is not None:
+                explicit_indent, _emit_end, hdr_line_end = hdr
+                block_base_indent = pending_parent_indent if pending_parent_indent is not None else 0
+                block_content_indent: int | None = (
+                    block_base_indent + explicit_indent if explicit_indent is not None else None
+                )
+                if hdr_line_end < n:
+                    if text[hdr_line_end] == "\n":
+                        i = hdr_line_end + 1
+                        lf_line += 1
+                    else:
+                        i, lf_line = _advance_yaml_linebreak(text, hdr_line_end, lf_line)
+                else:
+                    i = n
+                line_start = i
+                started_block_token = False
+
+                while i < n:
+                    sp = i
+                    while sp < n and text[sp] == " ":
+                        sp += 1
+                    sp_indent = sp - i
+                    m = eol_search(text, sp)
+                    k = n if m is None else m.start()
+
+                    # Blank / spaces-only line inside block scalar
+                    if sp == k:
+                        if started_block_token:
+                            append_ch("\n")
+                            out_lines.append(lf_line)
+                        if k < n:
+                            if text[k] == "\n":
+                                i = k + 1
+                                lf_line += 1
+                            else:
+                                i, lf_line = _advance_yaml_linebreak(text, k, lf_line)
+                        else:
+                            i = n
+                        line_start = i
+                        continue
+
+                    # Column-0 document marker unconditionally ends block scalar
+                    if sp_indent == 0 and (text[sp] == "-" or text[sp] == ".") and _is_doc_marker_at(text, sp, n):
+                        break
+
+                    if block_content_indent is None:
+                        if sp_indent <= block_base_indent:
+                            break
+                        block_content_indent = sp_indent
+                    elif sp_indent < block_content_indent:
+                        break
+
+                    # Literal block scalar content line (NO escape decoding, NO comment stripping)
+                    if not started_block_token:
+                        if out_chars:
+                            append_ch(_YAML_TOKEN_SEP)
+                            extend_ln([lf_line, lf_line, lf_line])
+                        started_block_token = True
+                    seg = text[i + block_content_indent : k]
+                    if seg:
+                        append_ch(seg)
+                        extend_ln([lf_line] * len(seg))
+                    if k < n:
+                        append_ch("\n")
+                        out_lines.append(lf_line)
+                        if text[k] == "\n":
+                            i = k + 1
+                            lf_line += 1
+                        else:
+                            i, lf_line = _advance_yaml_linebreak(text, k, lf_line)
+                        line_start = i
+                    else:
+                        i = n
+                        break
+
+                pending_parent_indent = None
+                line_key_col = None
+                prev_was_json_like = False
+                at_doc_start = False
+                at_line_indent = True
+                continue
+
+        # ── DOUBLE_QUOTED / SINGLE_QUOTED modes ──────────────────────────────
+        if ch == '"' or ch == "'":
+            if flow_depth == 0 and line_key_col is None:
+                line_key_col = col
+            close_pos: int | None = None
+            if i >= no_close_until[ch]:
+                close_pos, scanned_to = _scan_quoted_scalar_end(text, i, n, flow_depth)
+                if close_pos is None and scanned_to > no_close_until[ch]:
+                    no_close_until[ch] = scanned_to
+            if close_pos is not None:
+                tok_start_lf = lf_line
+                if close_pos > i + 1:
+                    if out_chars:
+                        append_ch(_YAML_TOKEN_SEP)
+                        extend_ln([tok_start_lf, tok_start_lf, tok_start_lf])
+                    chunk, chunk_lines, lf_line = _decode_yaml_escapes_stateless(
+                        text, i + 1, close_pos, lf_line, decode_dq=(ch == '"'), decode_sq=(ch == "'")
+                    )
+                    if chunk:
+                        append_ch(chunk)
+                        extend_ln(chunk_lines)
+                orig_line_start = line_start
+                last_lb = close_pos
+                while last_lb > orig_line_start and text[last_lb - 1] not in _YAML_LINE_BREAKS:
+                    last_lb -= 1
+                line_start = last_lb
+                if flow_depth == 0 and last_lb > orig_line_start:
+                    line_key_col = None
+                i = close_pos + 1
+                if flow_depth == 0:
+                    pending_parent_indent = None
+                prev_was_json_like = True
+                at_doc_start = False
+                continue
+
+            # Malformed unclosed quote: recover on the current line ONLY (stop before EOL,
+            # whitespace+# comment, or flow indicator in flow context) so it never leaks
+            # across lines, swallows comments, or blinds subsequent valid quotes.
+            tok_start_lf = lf_line
+            seg_start = i
+            k = i + 1
+            stop_fn = flow_plain_search if flow_depth > 0 else block_plain_search
+            while k < n:
+                m = stop_fn(text, k)
+                if m is None:
+                    k = n
+                    break
+                k = m.start()
+                c = text[k]
+                if c == "\n" or c in _YAML_LINE_BREAKS:
+                    break
+                if c == "#" and text[k - 1] in (" ", "\t"):
+                    break
+                if flow_depth > 0 and c in _YAML_FLOW_INDICATORS:
+                    break
+                k += 1
+            trim_k = k
+            while trim_k > seg_start and text[trim_k - 1] in (" ", "\t"):
+                trim_k -= 1
+            if trim_k > seg_start:
+                if out_chars:
+                    append_ch(_YAML_TOKEN_SEP)
+                    extend_ln([tok_start_lf, tok_start_lf, tok_start_lf])
+                seg = text[seg_start:trim_k]
+                append_ch(seg)
+                extend_ln([tok_start_lf] * len(seg))
+            i = k
+            if flow_depth == 0:
+                pending_parent_indent = None
+            prev_was_json_like = False
+            at_doc_start = False
+            continue
+
+        # ── FLOW_PLAIN mode (flow_depth > 0) ─────────────────────────────────
+        if flow_depth > 0:
+            if out_chars:
+                append_ch(_YAML_TOKEN_SEP)
+                extend_ln([lf_line, lf_line, lf_line])
+            while i < n:
+                seg_start = i
+                stopped_inline = False
+                while i < n:
+                    m = flow_plain_search(text, i)
+                    if m is None:
+                        i = n
+                        break
+                    i = m.start()
+                    c = text[i]
+                    if c == "\n" or c in _YAML_LINE_BREAKS:
+                        break
+                    if c in _YAML_FLOW_INDICATORS:
+                        stopped_inline = True
+                        break
+                    if c == ":" and (
+                        i + 1 == n
+                        or text[i + 1] in (" ", "\t")
+                        or text[i + 1] in _YAML_FLOW_INDICATORS
+                        or text[i + 1] in _YAML_LINE_BREAKS
+                    ):
+                        stopped_inline = True
+                        break
+                    if c == "#" and i > seg_start and text[i - 1] in (" ", "\t"):
+                        stopped_inline = True
+                        break
+                    i += 1
+                trim_end = i
+                while trim_end > seg_start and text[trim_end - 1] in (" ", "\t"):
+                    trim_end -= 1
+                if trim_end > seg_start:
+                    seg = text[seg_start:trim_end]
+                    append_ch(seg)
+                    extend_ln([lf_line] * len(seg))
+                if stopped_inline or i >= n:
+                    break
+
+                # Line break inside FLOW_PLAIN: skip blank lines and inspect next non-blank line
+                break_lf = lf_line
+                if text[i] == "\n":
+                    i += 1
+                    lf_line += 1
+                else:
+                    i, lf_line = _advance_yaml_linebreak(text, i, lf_line)
+                line_start = i
+                continued = False
+                while i < n:
+                    sp = i
+                    while sp < n and text[sp] in (" ", "\t"):
+                        sp += 1
+                    if sp >= n:
+                        i = n
+                        break
+                    nxt_ch = text[sp]
+                    if nxt_ch == "\n":
+                        i = sp + 1
+                        lf_line += 1
+                        line_start = i
+                        continue
+                    if nxt_ch in _YAML_LINE_BREAKS:
+                        i, lf_line = _advance_yaml_linebreak(text, sp, lf_line)
+                        line_start = i
+                        continue
+                    if nxt_ch == "#":
+                        i = sp
+                        break
+                    if sp == line_start and (nxt_ch == "-" or nxt_ch == ".") and _is_doc_marker_at(text, sp, n):
+                        i = sp
+                        break
+                    if nxt_ch in _YAML_FLOW_INDICATORS:
+                        i = sp
+                        break
+                    if nxt_ch == ":" and (
+                        sp + 1 == n
+                        or text[sp + 1] in (" ", "\t")
+                        or text[sp + 1] in _YAML_FLOW_INDICATORS
+                        or text[sp + 1] in _YAML_LINE_BREAKS
+                    ):
+                        i = sp
+                        break
+                    # Genuine FLOW_PLAIN continuation line!
+                    append_ch("\n")
+                    out_lines.append(break_lf)
+                    i = sp
+                    continued = True
+                    break
+                if not continued:
+                    break
+
+            prev_was_json_like = False
+            at_doc_start = False
+            continue
+
+        # ── BLOCK_PLAIN mode (flow_depth == 0) ───────────────────────────────
+        if line_key_col is None:
+            line_key_col = col
+        if pending_parent_indent is not None:
+            plain_parent_indent = pending_parent_indent
+        elif at_doc_start:
+            plain_parent_indent = -1
         else:
-            i = n
+            plain_parent_indent = col
+
+        if out_chars:
+            append_ch(_YAML_TOKEN_SEP)
+            extend_ln([lf_line, lf_line, lf_line])
+        terminated_by_colon = False
+        while i < n:
+            seg_start = i
+            stopped_inline = False
+            while i < n:
+                m = block_plain_search(text, i)
+                if m is None:
+                    i = n
+                    break
+                i = m.start()
+                c = text[i]
+                if c == "\n" or c in _YAML_LINE_BREAKS:
+                    break
+                if c == ":" and (
+                    i + 1 == n or text[i + 1] in (" ", "\t") or text[i + 1] in _YAML_LINE_BREAKS
+                ):
+                    stopped_inline = True
+                    terminated_by_colon = True
+                    break
+                if c == "#" and i > seg_start and text[i - 1] in (" ", "\t"):
+                    stopped_inline = True
+                    break
+                i += 1
+            trim_end = i
+            while trim_end > seg_start and text[trim_end - 1] in (" ", "\t"):
+                trim_end -= 1
+            if trim_end > seg_start:
+                seg = text[seg_start:trim_end]
+                append_ch(seg)
+                extend_ln([lf_line] * len(seg))
+            if stopped_inline or i >= n:
+                break
+
+            # Line break inside BLOCK_PLAIN: skip blank lines and inspect next non-blank line
+            break_lf = lf_line
+            if text[i] == "\n":
+                i += 1
+                lf_line += 1
+            else:
+                i, lf_line = _advance_yaml_linebreak(text, i, lf_line)
+            line_start = i
+            continued = False
+            while i < n:
+                sp = i
+                while sp < n and text[sp] == " ":
+                    sp += 1
+                sp_indent = sp - line_start
+                ws = sp
+                while ws < n and text[ws] in (" ", "\t"):
+                    ws += 1
+                has_tab = ws > sp
+                if ws >= n:
+                    i = n
+                    break
+                nxt_ch = text[ws]
+                if nxt_ch == "\n":
+                    i = ws + 1
+                    lf_line += 1
+                    line_start = i
+                    continue
+                if nxt_ch in _YAML_LINE_BREAKS:
+                    i, lf_line = _advance_yaml_linebreak(text, ws, lf_line)
+                    line_start = i
+                    continue
+                if nxt_ch == "#":
+                    i = ws
+                    break
+                if sp_indent == 0 and not has_tab and (nxt_ch == "-" or nxt_ch == ".") and _is_doc_marker_at(text, ws, n):
+                    i = ws
+                    break
+                if sp_indent > plain_parent_indent or (
+                    plain_parent_indent >= 0 and sp_indent == plain_parent_indent and has_tab
+                ):
+                    # Genuine BLOCK_PLAIN continuation line!
+                    append_ch("\n")
+                    out_lines.append(break_lf)
+                    line_key_col = None
+                    i = ws
+                    continued = True
+                    break
+                # Dedented: terminate BLOCK_PLAIN and leave i at line_start for EXPECT_TOKEN
+                at_line_indent = True
+                break
+            if not continued:
+                break
+
+        prev_was_json_like = False
+        at_doc_start = False
+        if not terminated_by_colon:
+            pending_parent_indent = None
+            line_key_col = None
 
     return "".join(out_chars), out_lines
 
