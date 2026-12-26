@@ -761,6 +761,8 @@ def _normalize_yaml_workflow_stdlib_core(
     *,
     start_pos: int = 0,
     start_lf_line: int = 1,
+    start_line_start: int | None = None,
+    start_line_key_col: int | None = None,
     stop_at_dedent: int | None = None,
     stop_after_pos: int | None = None,
     no_close_until: dict[str, int] | None = None,
@@ -786,10 +788,10 @@ def _normalize_yaml_workflow_stdlib_core(
 
     i = start_pos
     lf_line = start_lf_line
-    line_start = start_pos
+    line_start = start_pos if start_line_start is None else start_line_start
     line_sp_indent = 0
     line_has_tab = False
-    at_line_indent = True
+    at_line_indent = start_pos == line_start
     fresh_line = False
 
     flow_depth = 0
@@ -797,7 +799,7 @@ def _normalize_yaml_workflow_stdlib_core(
     pending_parent_indent: int | None = None
     pending_amp_colon_parent: int | None = None
     amp_colon_parent_indent: int | None = None
-    line_key_col: int | None = None
+    line_key_col: int | None = start_line_key_col
     block_val_on_line = False
     prev_was_json_like = False
     is_outer = stop_at_dedent is None and stop_after_pos is None
@@ -829,8 +831,34 @@ def _normalize_yaml_workflow_stdlib_core(
     block_plain_search = _YAML_BLOCK_PLAIN_STOP_RE.search
 
     if is_outer:
-        def _run_v11_shadow(q_pos: int, q_lf: int, stop_pos: int) -> tuple[str, list[int]]:
+        last_sh_ls = -1
+        last_sh_key_col: int | None = None
+
+        def _run_v11_shadow(
+            q_pos: int, q_lf: int, stop_pos: int, q_line_start: int
+        ) -> tuple[str, list[int]]:
             nonlocal shadow_amp_non_quote_until, shadow_flow_until, shadow_past_until
+            nonlocal last_sh_ls, last_sh_key_col
+            if q_line_start != last_sh_ls:
+                kp = q_line_start
+                while kp < n:
+                    while kp < n and text[kp] in (" ", "\t"):
+                        kp += 1
+                    if (
+                        kp < n
+                        and text[kp] in ("-", "?", ":")
+                        and kp + 1 < n
+                        and text[kp + 1] in (" ", "\t")
+                    ):
+                        kp += 1
+                        continue
+                    break
+                last_sh_ls = q_line_start
+                last_sh_key_col = (
+                    kp - q_line_start
+                    if kp < n and text[kp] not in _YAML_LINE_BREAKS
+                    else None
+                )
             (
                 sh_norm,
                 sh_lines,
@@ -845,6 +873,8 @@ def _normalize_yaml_workflow_stdlib_core(
                 text,
                 start_pos=q_pos + 1,
                 start_lf_line=q_lf,
+                start_line_start=q_line_start,
+                start_line_key_col=last_sh_key_col,
                 stop_after_pos=stop_pos,
                 no_close_until=shadow_no_close_until,
                 amp_non_quote_until=shadow_amp_non_quote_until,
@@ -853,6 +883,57 @@ def _normalize_yaml_workflow_stdlib_core(
                 v11_closed_quotes=inner_v11_closed_quotes,
             )
             return sh_norm, sh_lines
+
+        def _flush_swallowed_v11_quotes(
+            scan_start: int,
+            scan_end: int,
+            scan_lf: int,
+            stop_pos: int | None,
+            scan_line_start: int,
+        ) -> None:
+            if not inner_v11_closed_quotes or scan_start >= scan_end:
+                return
+            seg = text[scan_start:scan_end]
+            if '"' not in seg and "'" not in seg:
+                return
+            first_q = -1
+            first_q_lf = scan_lf
+            first_q_ls = scan_line_start
+            cur_lf = scan_lf
+            cur_ls = scan_line_start
+            q_scan = scan_start
+            while q_scan < scan_end:
+                qc = text[q_scan]
+                if qc == "\n":
+                    q_scan += 1
+                    cur_lf += 1
+                    cur_ls = q_scan
+                    continue
+                if qc in _YAML_LINE_BREAKS:
+                    q_scan, cur_lf = _advance_yaml_linebreak(text, q_scan, cur_lf, scan_end)
+                    cur_ls = q_scan
+                    continue
+                if qc in ('"', "'") and q_scan in inner_v11_closed_quotes:
+                    inner_v11_closed_quotes.discard(q_scan)
+                    if first_q < 0:
+                        first_q = q_scan
+                        first_q_lf = cur_lf
+                        first_q_ls = cur_ls
+                q_scan += 1
+            if first_q >= 0:
+                if stop_pos is None:
+                    m_stop = eol_search(text, scan_end)
+                    eff_stop = n if m_stop is None else m_stop.start()
+                else:
+                    eff_stop = stop_pos
+                sh_norm, sh_lines = _run_v11_shadow(first_q, first_q_lf, eff_stop, first_q_ls)
+                if sh_norm:
+                    if out_chars:
+                        sep_ln = sh_lines[0]
+                        append_ch(_YAML_TOKEN_SEP)
+                        extend_ln([sep_ln, sep_ln, sep_ln])
+                    append_ch(sh_norm)
+                    extend_ln(sh_lines)
 
     while i < n:
         if stop_after_pos is not None and i > stop_after_pos and (flow_depth == 0 or stop_after_pos < flow_until):
@@ -906,7 +987,10 @@ def _normalize_yaml_workflow_stdlib_core(
             if stop_at_dedent is not None and flow_depth == 0 and block_stop_pos is None:
                 saw_comment_block = True
             m = eol_search(text, i + 1)
-            i = n if m is None else m.start()
+            cmt_end = n if m is None else m.start()
+            if is_outer and inner_v11_closed_quotes:
+                _flush_swallowed_v11_quotes(i + 1, cmt_end, lf_line, cmt_end, line_start)
+            i = cmt_end
             continue
 
         col = i - line_start
@@ -939,7 +1023,10 @@ def _normalize_yaml_workflow_stdlib_core(
         # YAML directives (%YAML, %TAG) at column 0 in block context before/between docs
         if col == 0 and flow_depth == 0 and ch == "%" and at_doc_start:
             m = eol_search(text, i + 1)
-            i = n if m is None else m.start()
+            dir_end = n if m is None else m.start()
+            if is_outer and inner_v11_closed_quotes:
+                _flush_swallowed_v11_quotes(i + 1, dir_end, lf_line, dir_end, line_start)
+            i = dir_end
             continue
 
         if fresh_line:
@@ -1238,6 +1325,8 @@ def _normalize_yaml_workflow_stdlib_core(
                                 extend_ln([lf_line, lf_line, lf_line])
                             append_ch(suffix)
                             extend_ln([lf_line] * len(suffix))
+            if is_outer and inner_v11_closed_quotes:
+                _flush_swallowed_v11_quotes(i + 1, k, lf_line, None, line_start)
             prev_was_json_like = flow_depth > 0
             i = k
             continue
@@ -1255,6 +1344,8 @@ def _normalize_yaml_workflow_stdlib_core(
                 ):
                     break
                 k += 1
+            if is_outer and inner_v11_closed_quotes:
+                _flush_swallowed_v11_quotes(i + 1, k, lf_line, None, line_start)
             if flow_depth == 0:
                 pending_parent_indent = None
                 pending_amp_colon_parent = None
@@ -1278,6 +1369,8 @@ def _normalize_yaml_workflow_stdlib_core(
                 k = i + 1
                 while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
                     k += 1
+            if is_outer and inner_v11_closed_quotes:
+                _flush_swallowed_v11_quotes(i + 1, k, lf_line, None, line_start)
             prev_was_json_like = flow_depth > 0
             i = k
             continue
@@ -1291,6 +1384,8 @@ def _normalize_yaml_workflow_stdlib_core(
             hdr = _parse_yaml_block_header(text, i)
             if hdr is not None:
                 explicit_indent, _emit_end, hdr_line_end = hdr
+                if is_outer and inner_v11_closed_quotes:
+                    _flush_swallowed_v11_quotes(i + 1, hdr_line_end, lf_line, hdr_line_end, line_start)
                 block_base_indent = pending_parent_indent if pending_parent_indent is not None else 0
                 if stop_at_dedent is not None and block_base_indent < stop_at_dedent:
                     block_base_indent = stop_at_dedent
@@ -1309,6 +1404,7 @@ def _normalize_yaml_workflow_stdlib_core(
                 started_block_token = False
                 first_blk_v11_q = -1
                 first_blk_v11_q_lf = lf_line
+                first_blk_v11_q_ls = line_start
 
                 while i < n:
                     if stop_after_pos is not None and i > stop_after_pos and i < dq_post_dedent_until:
@@ -1365,13 +1461,22 @@ def _normalize_yaml_workflow_stdlib_core(
                                     if first_blk_v11_q < 0:
                                         first_blk_v11_q = q_scan
                                         first_blk_v11_q_lf = lf_line
+                                        first_blk_v11_q_ls = line_start
                                 q_scan += 1
                     if (
-                        stop_after_pos is not None
-                        and k > stop_after_pos
-                        and v11_closed_quotes is not None
+                        v11_closed_quotes is not None
+                        and seg
+                        and ('"' in seg or "'" in seg)
+                        and (
+                            (stop_after_pos is not None and k > stop_after_pos)
+                            or (stop_at_dedent is not None and block_stop_pos is not None)
+                        )
                     ):
-                        q_scan = max(sp, stop_after_pos + 1)
+                        q_scan = (
+                            max(sp, stop_after_pos + 1)
+                            if stop_after_pos is not None
+                            else sp
+                        )
                         while q_scan < k:
                             if text[q_scan] in ('"', "'"):
                                 v11_closed_quotes.add(q_scan)
@@ -1401,7 +1506,9 @@ def _normalize_yaml_workflow_stdlib_core(
                     while blk_rem < i and (text[blk_rem] in (" ", "\t") or text[blk_rem] in _YAML_LINE_BREAKS):
                         blk_rem += 1
                     if blk_rem < i:
-                        sh_norm, sh_lines = _run_v11_shadow(first_blk_v11_q, first_blk_v11_q_lf, i - 1)
+                        sh_norm, sh_lines = _run_v11_shadow(
+                            first_blk_v11_q, first_blk_v11_q_lf, i - 1, first_blk_v11_q_ls
+                        )
                         if sh_norm:
                             if out_chars:
                                 sep_ln = sh_lines[0]
@@ -1425,7 +1532,18 @@ def _normalize_yaml_workflow_stdlib_core(
                 nc_map = post_dedent_no_close_until
             else:
                 nc_map = no_close_until
-            if i >= nc_map[ch]:
+            if ch == "'" and i + 1 < n and text[i + 1] == "'":
+                sq_run_end = i + 2
+                while sq_run_end < n and text[sq_run_end] == "'":
+                    sq_run_end += 1
+                if (sq_run_end - i) % 2 == 0:
+                    if _is_valid_yaml_quote_closer(text, sq_run_end - 1, n, flow_depth):
+                        close_pos = sq_run_end - 1
+                elif sq_run_end - 1 >= nc_map[ch]:
+                    close_pos, scanned_to = _scan_quoted_scalar_end(text, i, n, flow_depth)
+                    if close_pos is None and scanned_to > nc_map[ch]:
+                        nc_map[ch] = scanned_to
+            elif i >= nc_map[ch]:
                 close_pos, scanned_to = _scan_quoted_scalar_end(text, i, n, flow_depth)
                 if close_pos is None and scanned_to > nc_map[ch]:
                     nc_map[ch] = scanned_to
@@ -1463,32 +1581,65 @@ def _normalize_yaml_workflow_stdlib_core(
                             block_stop_lf = q_lf
                             break
                         q_pos = q_ws
-                if v11_closed_quotes is not None and (
+                _dedent_multiline_colon = False
+                if (
                     stop_at_dedent is not None
-                    or (stop_after_pos is not None and close_pos > stop_after_pos)
+                    and block_stop_pos is not None
+                    and flow_depth == 0
+                    and eol_search(text, orig_i + 1, close_pos) is not None
+                ):
+                    _dc = close_pos + 1
+                    while _dc < n and text[_dc] in (" ", "\t"):
+                        _dc += 1
+                    if _dc < n and text[_dc] == ":" and (
+                        _dc + 1 == n
+                        or text[_dc + 1] in (" ", "\t")
+                        or text[_dc + 1] in _YAML_LINE_BREAKS
+                    ):
+                        _dedent_multiline_colon = True
+                if (
+                    not _dedent_multiline_colon
+                    and v11_closed_quotes is not None
+                    and (
+                        stop_at_dedent is not None
+                        or (stop_after_pos is not None and close_pos > stop_after_pos)
+                    )
                 ):
                     v11_closed_quotes.add(close_pos)
                 first_inner_v11_q = -1
                 first_inner_v11_q_lf = tok_start_lf
+                first_inner_v11_q_ls = line_start
                 if is_outer and inner_v11_closed_quotes:
                     if orig_i in inner_v11_closed_quotes:
                         inner_v11_closed_quotes.discard(orig_i)
                         first_inner_v11_q = orig_i
                         first_inner_v11_q_lf = tok_start_lf
+                        first_inner_v11_q_ls = line_start
                     else:
-                        other_q = "'" if ch == '"' else '"'
-                        if other_q in text[orig_i + 1 : close_pos]:
+                        inner_raw = text[orig_i + 1 : close_pos]
+                        if '"' in inner_raw or "'" in inner_raw:
                             q_scan = orig_i + 1
                             q_scan_lf = tok_start_lf
+                            q_scan_ls = line_start
                             while q_scan < close_pos:
                                 qc = text[q_scan]
                                 if qc == "\n":
+                                    q_scan += 1
                                     q_scan_lf += 1
-                                elif qc == other_q and q_scan in inner_v11_closed_quotes:
+                                    q_scan_ls = q_scan
+                                    continue
+                                if qc in _YAML_LINE_BREAKS:
+                                    q_scan, q_scan_lf = _advance_yaml_linebreak(
+                                        text, q_scan, q_scan_lf, close_pos
+                                    )
+                                    q_scan_ls = q_scan
+                                    continue
+                                if qc in ('"', "'") and q_scan in inner_v11_closed_quotes:
                                     inner_v11_closed_quotes.discard(q_scan)
                                     if first_inner_v11_q < 0:
                                         first_inner_v11_q = q_scan
                                         first_inner_v11_q_lf = q_scan_lf
+                                        first_inner_v11_q_ls = q_scan_ls
                                 q_scan += 1
                 if close_pos > i + 1:
                     if out_chars:
@@ -1516,11 +1667,39 @@ def _normalize_yaml_workflow_stdlib_core(
                     and close_pos not in post_dedent_flow_revisited
                 ):
                     q_prev = close_pos - 1
-                    while q_prev >= last_lb and text[q_prev] in (" ", "\t"):
-                        q_prev -= 1
-                    if q_prev < last_lb or text[q_prev] in ("[", "{", ",", ":", "?"):
-                        post_dedent_flow_revisited.add(close_pos)
-                        revisit_flow_close = True
+                    for _ in range(3):
+                        ws_end = q_prev
+                        while q_prev >= last_lb and text[q_prev] in (" ", "\t"):
+                            q_prev -= 1
+                        if q_prev < last_lb or text[q_prev] in ("[", "{", ",", ":", "?"):
+                            post_dedent_flow_revisited.add(close_pos)
+                            revisit_flow_close = True
+                            break
+                        if q_prev == ws_end:
+                            break
+                        if text[q_prev] == ">":
+                            p_lt = q_prev - 1
+                            while p_lt >= last_lb and text[p_lt] not in ("<", " ", "\t"):
+                                p_lt -= 1
+                            if p_lt > last_lb and text[p_lt] == "<" and text[p_lt - 1] == "!":
+                                q_prev = p_lt - 2
+                                continue
+                            break
+                        p_tok = q_prev
+                        while p_tok >= last_lb and text[p_tok] not in (" ", "\t", "[", "{", ",", "]", "}"):
+                            if (
+                                text[p_tok] == ":"
+                                and p_tok > last_lb
+                                and text[p_tok - 1] in ('"', "'", "]", "}")
+                                and p_tok + 1 <= q_prev
+                                and text[p_tok + 1] in ("&", "!")
+                            ):
+                                break
+                            p_tok -= 1
+                        if p_tok + 1 <= q_prev and text[p_tok + 1] in ("&", "!"):
+                            q_prev = p_tok
+                            continue
+                        break
                 i = close_pos if revisit_flow_close else close_pos + 1
                 if flow_depth == 0:
                     pending_parent_indent = None
@@ -1530,7 +1709,9 @@ def _normalize_yaml_workflow_stdlib_core(
                 prev_was_json_like = True
                 at_doc_start = False
                 if first_inner_v11_q >= 0:
-                    sh_norm, sh_lines = _run_v11_shadow(first_inner_v11_q, first_inner_v11_q_lf, close_pos)
+                    sh_norm, sh_lines = _run_v11_shadow(
+                        first_inner_v11_q, first_inner_v11_q_lf, close_pos, first_inner_v11_q_ls
+                    )
                     if sh_norm:
                         if out_chars:
                             sep_ln = sh_lines[0]
@@ -1539,6 +1720,8 @@ def _normalize_yaml_workflow_stdlib_core(
                         append_ch(sh_norm)
                         extend_ln(sh_lines)
                 if stop_at_dedent is not None and block_stop_pos is not None and not revisit_flow_close:
+                    if _dedent_multiline_colon:
+                        break
                     if flow_depth > 0 and block_stop_pos < flow_until:
                         break
                     if flow_depth == 0 and i < dq_post_dedent_until:
@@ -1576,6 +1759,8 @@ def _normalize_yaml_workflow_stdlib_core(
                 seg = text[seg_start:trim_k]
                 append_ch(seg)
                 extend_ln([tok_start_lf] * len(seg))
+            if is_outer and inner_v11_closed_quotes:
+                _flush_swallowed_v11_quotes(seg_start, k, tok_start_lf, None, line_start)
             i = k
             if flow_depth == 0:
                 pending_parent_indent = None
@@ -1594,6 +1779,7 @@ def _normalize_yaml_workflow_stdlib_core(
             hit_flow_cap = False
             first_fp_v11_q = -1
             first_fp_v11_q_lf = lf_line
+            first_fp_v11_q_ls = line_start
             while i < n:
                 seg_start = i
                 stopped_inline = False
@@ -1636,6 +1822,24 @@ def _normalize_yaml_workflow_stdlib_core(
                                 if first_fp_v11_q < 0:
                                     first_fp_v11_q = q_scan
                                     first_fp_v11_q_lf = lf_line
+                                    first_fp_v11_q_ls = line_start
+                            q_scan += 1
+                    if (
+                        v11_closed_quotes is not None
+                        and ('"' in seg or "'" in seg)
+                        and (
+                            (stop_after_pos is not None and trim_end > stop_after_pos)
+                            or (stop_at_dedent is not None and block_stop_pos is not None)
+                        )
+                    ):
+                        q_scan = (
+                            max(seg_start, stop_after_pos + 1)
+                            if stop_after_pos is not None
+                            else seg_start
+                        )
+                        while q_scan < trim_end:
+                            if text[q_scan] in ('"', "'"):
+                                v11_closed_quotes.add(q_scan)
                             q_scan += 1
                 if stopped_inline or i >= n:
                     break
@@ -1712,7 +1916,9 @@ def _normalize_yaml_workflow_stdlib_core(
             if first_fp_v11_q >= 0:
                 m_fp_eol = eol_search(text, i)
                 fp_stop = n if m_fp_eol is None else m_fp_eol.start()
-                sh_norm, sh_lines = _run_v11_shadow(first_fp_v11_q, first_fp_v11_q_lf, fp_stop)
+                sh_norm, sh_lines = _run_v11_shadow(
+                    first_fp_v11_q, first_fp_v11_q_lf, fp_stop, first_fp_v11_q_ls
+                )
                 if sh_norm:
                     if out_chars:
                         sep_ln = sh_lines[0]
@@ -1745,6 +1951,7 @@ def _normalize_yaml_workflow_stdlib_core(
         deferred_v11_chunks: list[tuple[str, list[int]]] = []
         first_swallowed_v11_q = -1
         first_swallowed_v11_q_lf = lf_line
+        first_swallowed_v11_q_ls = line_start
         while i < n:
             if stop_after_pos is not None and i > stop_after_pos and i < dq_post_dedent_until:
                 break
@@ -1788,13 +1995,21 @@ def _normalize_yaml_workflow_stdlib_core(
                             if first_swallowed_v11_q < 0:
                                 first_swallowed_v11_q = q_scan
                                 first_swallowed_v11_q_lf = lf_line
+                                first_swallowed_v11_q_ls = line_start
                         q_scan += 1
                 if (
-                    stop_after_pos is not None
-                    and trim_end > stop_after_pos
-                    and v11_closed_quotes is not None
+                    v11_closed_quotes is not None
+                    and ('"' in seg or "'" in seg)
+                    and (
+                        (stop_after_pos is not None and trim_end > stop_after_pos)
+                        or (stop_at_dedent is not None and block_stop_pos is not None)
+                    )
                 ):
-                    q_scan = max(seg_start, stop_after_pos + 1)
+                    q_scan = (
+                        max(seg_start, stop_after_pos + 1)
+                        if stop_after_pos is not None
+                        else seg_start
+                    )
                     while q_scan < trim_end:
                         if text[q_scan] in ('"', "'"):
                             v11_closed_quotes.add(q_scan)
@@ -1926,7 +2141,9 @@ def _normalize_yaml_workflow_stdlib_core(
                         continue
                     break
                 sw_stop = sw_next
-            sh_norm, sh_lines = _run_v11_shadow(first_swallowed_v11_q, first_swallowed_v11_q_lf, sw_stop)
+            sh_norm, sh_lines = _run_v11_shadow(
+                first_swallowed_v11_q, first_swallowed_v11_q_lf, sw_stop, first_swallowed_v11_q_ls
+            )
             if sh_norm:
                 deferred_v11_chunks.append((sh_norm, sh_lines))
 
