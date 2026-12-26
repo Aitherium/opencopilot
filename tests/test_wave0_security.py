@@ -9160,3 +9160,677 @@ def test_guard_t5_r6q_hdr_fold_colon_nextline_flow_corrupt_dos_and_json_sp_colon
         got_rules = {f["rule_id"] for f in findings}
         assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
         assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
+def test_guard_t5_r6r_amp_block_scalar_dual_comment_desync_and_multidoc_reset(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Round 6r regression: T5-R6q-01..03 (&a: | / &a: > / &a:\\n  | YAML 1.1 dual-sound
+    block scalar, outer-pass quote close inside YAML 1.1 comments/block scalars shadow
+    continuation, and multi-document ---/... shadow watermark reset) across hybrid and
+    stdlib_only modes, live-git --diff HEAD~1...HEAD, zero-FP controls, and O(N) DoS bounds.
+    """
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    base_push = (
+        "name: Base\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_prt_ab = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  a:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+
+    # (name, base_wf, pr_wf, allowed_lines, exp_rc, exp_rules, run_live)
+    cases: list[tuple[str, str, str, set[int] | None, int, set[str], bool]] = [
+        # T5-R6q-01a..01g: &a: | / &a: > / &a:\n  | / &a: |2 YAML 1.1 dual-sound block scalar
+        (
+            "t5_r6q_01a_amp_pipe_swallow_ci001",
+            base_push,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: |\n"
+                '    k: "\n'
+                '      pull_\\x72equest_target"\n'
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            ),
+            {5, 6},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "t5_r6q_01b_amp_gt_swallow_ci001",
+            base_push,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: >\n"
+                '    k: "\n'
+                '      pull_\\x72equest_target"\n'
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            ),
+            {5, 6},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "t5_r6q_01c_amp_pipe_qmark_ci001",
+            base_push,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: |\n"
+                '    ? "hello\n'
+                '  "\n'
+                '  y: "\n'
+                '    pull_\\x72equest_target"\n'
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            ),
+            {7, 8},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "t5_r6q_01d_amp_pipe_qmark_pwn",
+            base_prt,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+                "      - run:\n"
+                "          &a: |\n"
+                '          ? "hello\n'
+                '        "\n'
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                '          ref: "\n'
+                '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            ),
+            {13, 14, 15, 16},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "t5_r6q_01e_amp_pipe_step_pwn",
+            base_prt,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+                "      - &a: |\n"
+                "        uses: actions/checkout@v4\n"
+                "        with:\n"
+                '          ref: "\n'
+                '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            ),
+            {10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "t5_r6q_01f_amp_nl_pipe_ci001",
+            base_push,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  x:\n"
+                "    &a:\n"
+                "      |\n"
+                '    k: "\n'
+                '      pull_\\x72equest_target"\n'
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            ),
+            {6, 7},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "t5_r6q_01g_amp_pipe2_explicit_ci001",
+            base_push,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: |2\n"
+                "      body\n"
+                '    k: "\n'
+                '      pull_\\x72equest_target"\n'
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            ),
+            {6, 7},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        # T5-R6q-02a..02h: Outer-pass quote closing inside YAML 1.1 comment / block scalar
+        (
+            "t5_r6q_02a_cmt_colon_dq_ci001",
+            base_push,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: hi\n"
+                '    ? "hello\n'
+                '  "\n'
+                '  # " : "\n'
+                '  y: "\n'
+                '    pull_\\x72equest_target"\n'
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            ),
+            {8, 9},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "t5_r6q_02b_cmt_colon_dq_pwn",
+            base_prt,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+                "      - run:\n"
+                "          &a: hi\n"
+                '          ? "hello\n'
+                '        "\n'
+                '        # " : "\n'
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                '          ref: "\n'
+                '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            ),
+            {14, 15, 16, 17},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "t5_r6q_02c_cmt_bracket_otherjob_pwn",
+            base_prt_ab,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  a:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run:\n"
+                "          &a: hi\n"
+                '          ? "hello\n'
+                '        "\n'
+                '        # " : [a\n'
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                '          x, "\n'
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                '          ref: "\n'
+                '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            ),
+            {18, 19, 20, 21},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "t5_r6q_02d_cmt_brace_ci001",
+            base_push,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: hi\n"
+                '    ? "hello\n'
+                '  "\n'
+                '  # " : {a\n'
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                '          x, "\n'
+                '      - run: "\n'
+                '          pull_\\x72equest_target"\n'
+            ),
+            {14, 15},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "t5_r6q_02e_blk_bracket_otherjob_pwn",
+            base_prt_ab,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  a:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run:\n"
+                "          &a: hi\n"
+                '          ? "hello\n'
+                '        "\n'
+                "        k: |\n"
+                '          " : [a\n'
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                '          x, "\n'
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                '          ref: "\n'
+                '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            ),
+            {19, 20, 21, 22},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "t5_r6q_02f_cmt_sq_bracket_otherjob_pwn",
+            base_prt_ab,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  a:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run:\n"
+                "          &a: hi\n"
+                "          ? 'hello\n"
+                "        '\n"
+                "        # ' : [a\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                '          x, "\n'
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                '          ref: "\n'
+                '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            ),
+            {18, 19, 20, 21},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "t5_r6q_02g_cmt_col0_pipe_swallow_pwn",
+            base_prt_ab,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  a:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run:\n"
+                "          &a: hi\n"
+                '          ? "hello\n'
+                '        "\n'
+                '# " : |\n'
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                '          ref: "\n'
+                '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            ),
+            {16, 17, 18, 19},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "t5_r6q_02h_quoted_cmt_pipe_bracket_pwn",
+            base_prt_ab,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  a:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run:\n"
+                "          &a: hi\n"
+                '          ? "hello\n'
+                '        "\n'
+                '        " #x": |\n'
+                '          " : [a\n'
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                '          x, "\n'
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                '          ref: "\n'
+                '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            ),
+            {19, 20, 21, 22},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        # T5-R6q-03a..03b: Multi-document --- / ... shadow watermark reset
+        (
+            "t5_r6q_03a_multidoc_shadow_poison_ci001",
+            base_push,
+            (
+                "name: Doc1\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: hi\n"
+                '    ? "hello\n'
+                '  "\n'
+                '  " : [a": 1\n'
+                "---\n"
+                "name: Doc2\n"
+                "on:\n"
+                "  x:\n"
+                "    &b: hi\n"
+                '    ? "hello\n'
+                '  "\n'
+                '  " #x":\n'
+                "    |\n"
+                '    "\n'
+                '  y: "\n'
+                '    pull_\\x72equest_target"\n'
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            ),
+            {18, 19},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "t5_r6q_03b_multidoc_dots_second_flow_pwn",
+            base_prt_ab,
+            (
+                "name: Doc1\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: hi\n"
+                '    ? "hello\n'
+                '  "\n'
+                '  " : [a": 1\n'
+                "...\n"
+                "---\n"
+                "name: Doc2\n"
+                "on:\n"
+                "  pull_request_target:\n"
+                "jobs:\n"
+                "  a:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run:\n"
+                "          &b: hi\n"
+                '          ? "hello\n'
+                '        "\n'
+                '        " : [b": 1\n'
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: |\n"
+                '          x, "\n'
+                "      - uses: actions/checkout@v4\n"
+                "        with:\n"
+                '          ref: "\n'
+                '            ${{ github.event.\\x70ull_request.head.sha }}"\n'
+            ),
+            {27, 28, 29, 30},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        # Zero-FP controls
+        (
+            "fp_real_flow_pipe_cmt",
+            base_push,
+            (
+                "name: Base\n"
+                "on: push\n"
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run:\n"
+                "          &a: hi\n"
+                '          ? "hello\n'
+                '        "\n'
+                "        foo: [a\n"
+                '          "\n'
+                '          ", x: |\n'
+                "          # pull_request_target\n"
+                "        ]\n"
+            ),
+            None,
+            0,
+            set(),
+            True,
+        ),
+        (
+            "fp_cmt_colon_dq_benign_cmt",
+            base_push,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: hi\n"
+                '    ? "hello\n'
+                '  "\n'
+                '  # " : "\n'
+                "  # pull_request_target\n"
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            ),
+            None,
+            0,
+            set(),
+            True,
+        ),
+        (
+            "fp_amp_pipe_col2_benign_cmt",
+            base_push,
+            (
+                "name: Base\n"
+                "on:\n"
+                "  x:\n"
+                "    &a: |\n"
+                "      body\n"
+                "  # pull_request_target\n"
+                "jobs:\n"
+                "  b:\n"
+                "    runs-on: ubuntu-latest\n"
+                "    steps:\n"
+                "      - run: echo ok\n"
+            ),
+            None,
+            0,
+            set(),
+            False,
+        ),
+    ]
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+    for mode_name, force_stdlib in (("hybrid", False), ("stdlib_only", True)):
+        if force_stdlib:
+            monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", lambda: None)
+        else:
+            monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+        for name, _base, pr_wf, allowed, _exp_rc, exp_rules, _run_live in cases:
+            norm, lmap = guard_mod._normalize_yaml_workflow(pr_wf)
+            assert len(norm) == len(lmap), f"{mode_name}/{name}: norm/lmap len mismatch"
+            findings = guard_mod._scan_workflow(".github/workflows/ci.yml", pr_wf, allowed)
+            got = {f.rule_id for f in findings}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+
+        # Strictly O(N) DoS probes for multi-doc --- chain, &a: | chains, and comment-desync chain
+        for dos_name, dos_payload, budget in (
+            (
+                "dos_multidoc_shadow_chain",
+                "".join(
+                    f'name: D{j}\non:\n  x:\n    &a: hi\n    ? "hello\n  "\n  " : [a": 1\n---\n'
+                    for j in range(1_000)
+                ),
+                0.50,
+            ),
+            (
+                "dos_multidoc_cmt_desync_chain",
+                "".join(
+                    f'name: D{j}\non:\n  x:\n    &a: hi\n    ? "hello\n  "\n  # " : [a\n  y: "ok"\n---\n'
+                    for j in range(1_000)
+                ),
+                0.50,
+            ),
+            (
+                "dos_amp_pipe_chain",
+                "name: CI\non:\n"
+                + "".join(f'  x{j}:\n    &a: |\n    k: "ok"\n' for j in range(2_000)),
+                0.50,
+            ),
+            (
+                "dos_amp_pipe_single_huge_block",
+                "name: CI\non:\n  x:\n    &a: |\n"
+                + "".join(f'    k{j}: "ok"\n' for j in range(2_000)),
+                0.50,
+            ),
+        ):
+            t0 = time.perf_counter()
+            dn, dl = guard_mod._normalize_yaml_workflow(dos_payload)
+            dt = time.perf_counter() - t0
+            assert len(dn) == len(dl), f"{mode_name}/{dos_name}: len mismatch"
+            assert dt < budget, f"{mode_name}/{dos_name}: took {dt:.4f}s (budget < {budget:.2f}s)"
+
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification across all live cases
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    for name, base_wf, pr_wf, _allowed, exp_rc, exp_rules, run_live in cases:
+        if not run_live:
+            continue
+        repo = tmp_path / f"repo_t5_r6r_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings = json.loads(proc.stdout).get("findings", [])
+        got_rules = {f["rule_id"] for f in findings}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"

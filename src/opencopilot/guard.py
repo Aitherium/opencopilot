@@ -801,6 +801,7 @@ def _normalize_yaml_workflow_stdlib_core(
     pending_parent_indent: int | None = None
     pending_amp_colon_parent: int | None = None
     amp_colon_parent_indent: int | None = None
+    pending_amp_block_col: int | None = None
     line_key_col: int | None = start_line_key_col
     block_val_on_line = False
     prev_was_json_like = False
@@ -840,6 +841,8 @@ def _normalize_yaml_workflow_stdlib_core(
         last_flush_eol = -1
         shadow_line_scanned_until = -1
         shadow_eof_until = -1
+        last_sh_end = -1
+        last_sh_end_lf = 1
 
         def _extend_stop_past_trailing_colon(q_pos: int, base_stop: int) -> int:
             nonlocal shadow_eof_until
@@ -901,10 +904,15 @@ def _normalize_yaml_workflow_stdlib_core(
             return max(base_stop, p)
 
         def _run_v11_shadow(
-            q_pos: int, q_lf: int, stop_pos: int, q_line_start: int
+            q_pos: int,
+            q_lf: int,
+            stop_pos: int,
+            q_line_start: int,
+            *,
+            skip_first: bool = True,
         ) -> tuple[str, list[int]]:
             nonlocal shadow_amp_non_quote_until, shadow_flow_until, shadow_past_until
-            nonlocal last_sh_ls, last_sh_key_col
+            nonlocal last_sh_ls, last_sh_key_col, last_sh_end, last_sh_end_lf
             if q_line_start != last_sh_ls:
                 kp = q_line_start
                 while kp < n:
@@ -928,8 +936,8 @@ def _normalize_yaml_workflow_stdlib_core(
             (
                 sh_norm,
                 sh_lines,
-                _,
-                _,
+                last_sh_end,
+                last_sh_end_lf,
                 _,
                 shadow_amp_non_quote_until,
                 _,
@@ -937,7 +945,7 @@ def _normalize_yaml_workflow_stdlib_core(
                 shadow_past_until,
             ) = _normalize_yaml_workflow_stdlib_core(
                 text,
-                start_pos=q_pos + 1,
+                start_pos=q_pos + 1 if skip_first else q_pos,
                 start_lf_line=q_lf,
                 start_line_start=q_line_start,
                 start_line_key_col=last_sh_key_col,
@@ -1090,10 +1098,15 @@ def _normalize_yaml_workflow_stdlib_core(
             pending_parent_indent = None
             pending_amp_colon_parent = None
             amp_colon_parent_indent = None
+            pending_amp_block_col = None
             line_key_col = None
             block_val_on_line = False
             prev_was_json_like = False
             at_doc_start = True
+            if is_outer:
+                shadow_line_scanned_until = -1
+                shadow_eof_until = -1
+                last_flush_ls = -1
             continue
 
         # YAML directives (%YAML, %TAG) at column 0 in block context before/between docs
@@ -1136,6 +1149,7 @@ def _normalize_yaml_workflow_stdlib_core(
             )
         ):
             pending_parent_indent = None
+            pending_amp_block_col = None
 
         if (
             flow_depth == 0
@@ -1158,6 +1172,7 @@ def _normalize_yaml_workflow_stdlib_core(
                 outer_flow_open_pos.append(i)
             pending_amp_colon_parent = None
             amp_colon_parent_indent = None
+            pending_amp_block_col = None
             block_val_on_line = False
             prev_was_json_like = False
             at_doc_start = False
@@ -1177,6 +1192,7 @@ def _normalize_yaml_workflow_stdlib_core(
                 pending_parent_indent = None
                 pending_amp_colon_parent = None
                 amp_colon_parent_indent = None
+                pending_amp_block_col = None
                 block_val_on_line = False
                 if stop_at_dedent is not None and block_stop_pos is not None:
                     flow_until = max(flow_until, i + 1)
@@ -1205,6 +1221,7 @@ def _normalize_yaml_workflow_stdlib_core(
             pending_parent_indent = max(col, stop_at_dedent) if stop_at_dedent is not None else col
             pending_amp_colon_parent = None
             amp_colon_parent_indent = None
+            pending_amp_block_col = None
             line_key_col = None
             block_val_on_line = False
             prev_was_json_like = False
@@ -1223,6 +1240,7 @@ def _normalize_yaml_workflow_stdlib_core(
                 pending_parent_indent = max(col, stop_at_dedent) if stop_at_dedent is not None else col
                 pending_amp_colon_parent = None
                 amp_colon_parent_indent = None
+                pending_amp_block_col = None
                 line_key_col = None
                 block_val_on_line = False
             elif flow_in_value:
@@ -1249,6 +1267,7 @@ def _normalize_yaml_workflow_stdlib_core(
                 )
                 amp_colon_parent_indent = pending_amp_colon_parent
                 pending_amp_colon_parent = None
+                pending_amp_block_col = None
                 line_key_col = None
                 block_val_on_line = True
             elif flow_in_value:
@@ -1262,6 +1281,7 @@ def _normalize_yaml_workflow_stdlib_core(
         if ch == "&":
             if flow_depth == 0:
                 amp_colon_parent_indent = None
+                pending_amp_block_col = None
                 if line_key_col is None and not block_val_on_line:
                     line_key_col = col
             k = i + 1
@@ -1325,6 +1345,8 @@ def _normalize_yaml_workflow_stdlib_core(
                                     and (not b_crossed_nl or b_pos - b_line_start >= pending_parent_indent)
                                     and _parse_yaml_block_header(text, b_pos) is not None
                                 ):
+                                    if col > pending_parent_indent:
+                                        pending_amp_block_col = col
                                     k += 1
                                     continue
                                 if block_stop_pos is not None:
@@ -1430,6 +1452,7 @@ def _normalize_yaml_workflow_stdlib_core(
                 pending_parent_indent = None
                 pending_amp_colon_parent = None
                 amp_colon_parent_indent = None
+                pending_amp_block_col = None
                 block_val_on_line = False
             prev_was_json_like = flow_depth > 0
             at_doc_start = False
@@ -1464,6 +1487,9 @@ def _normalize_yaml_workflow_stdlib_core(
             hdr = _parse_yaml_block_header(text, i)
             if hdr is not None:
                 explicit_indent, _emit_end, hdr_line_end = hdr
+                blk_amp_col = pending_amp_block_col if is_outer else None
+                pending_amp_block_col = None
+                blk_v11_chunks: list[tuple[str, list[int]]] = []
                 first_blk_v11_q = -1
                 first_blk_v11_q_lf = lf_line
                 first_blk_v11_q_ls = line_start
@@ -1533,6 +1559,43 @@ def _normalize_yaml_workflow_stdlib_core(
                     elif sp_indent < block_content_indent:
                         break
 
+                    if blk_amp_col is not None and (
+                        sp_indent <= blk_amp_col
+                        or (
+                            explicit_indent is not None
+                            and sp_indent < blk_amp_col + explicit_indent
+                        )
+                    ):
+                        blk_amp_col = None
+                        if line_start >= qmark_dual_until:
+                            (
+                                v11_norm,
+                                v11_lines,
+                                v11_end,
+                                _v11_end_lf,
+                                _v11_invalid_v12,
+                                inner_amp_non_quote_until,
+                                inner_blk_amp_non_block_until,
+                                inner_flow_until,
+                                inner_dq_post_dedent_until,
+                            ) = _normalize_yaml_workflow_stdlib_core(
+                                text,
+                                start_pos=line_start,
+                                start_lf_line=lf_line,
+                                stop_at_dedent=block_base_indent,
+                                no_close_until=inner_no_close_until,
+                                amp_non_quote_until=inner_amp_non_quote_until,
+                                blk_amp_non_block_until=inner_blk_amp_non_block_until,
+                                flow_until=inner_flow_until,
+                                dq_post_dedent_until=inner_dq_post_dedent_until,
+                                v11_closed_quotes=inner_v11_closed_quotes,
+                                v11_quoted_spans=inner_v11_quoted_spans,
+                                post_dedent_flow_revisited=inner_post_dedent_flow_revisited,
+                            )
+                            qmark_dual_until = max(qmark_dual_until, v11_end)
+                            if v11_norm:
+                                blk_v11_chunks.append((v11_norm, v11_lines))
+
                     # Literal block scalar content line (NO escape decoding, NO comment stripping)
                     if not started_block_token:
                         if out_chars:
@@ -1587,10 +1650,19 @@ def _normalize_yaml_workflow_stdlib_core(
                 pending_parent_indent = None
                 pending_amp_colon_parent = None
                 amp_colon_parent_indent = None
+                pending_amp_block_col = None
                 line_key_col = None
                 block_val_on_line = False
                 prev_was_json_like = False
                 at_doc_start = False
+                if blk_v11_chunks:
+                    for v11_norm, v11_lines in blk_v11_chunks:
+                        if out_chars:
+                            sep_ln = v11_lines[0]
+                            append_ch(_YAML_TOKEN_SEP)
+                            extend_ln([sep_ln, sep_ln, sep_ln])
+                        append_ch(v11_norm)
+                        extend_ln(v11_lines)
                 if first_blk_v11_q >= 0:
                     blk_stop = _extend_stop_past_trailing_colon(
                         first_blk_v11_q, max(i - 1, first_blk_v11_q)
@@ -1806,6 +1878,7 @@ def _normalize_yaml_workflow_stdlib_core(
                     pending_parent_indent = None
                     pending_amp_colon_parent = None
                     amp_colon_parent_indent = None
+                    pending_amp_block_col = None
                     block_val_on_line = False
                 prev_was_json_like = True
                 at_doc_start = False
@@ -1821,6 +1894,28 @@ def _normalize_yaml_workflow_stdlib_core(
                             extend_ln([sep_ln, sep_ln, sep_ln])
                         append_ch(sh_norm)
                         extend_ln(sh_lines)
+                    if (
+                        flow_depth == 0
+                        and dq_stop < n
+                        and last_sh_end > close_pos + 1
+                        and last_sh_end < n
+                        and last_sh_end >= shadow_eof_until
+                        and last_sh_end >= shadow_flow_until
+                    ):
+                        shadow_eof_until = n
+                        sh_ls = last_sh_end
+                        while sh_ls > 0 and text[sh_ls - 1] not in _YAML_LINE_BREAKS:
+                            sh_ls -= 1
+                        sh2_norm, sh2_lines = _run_v11_shadow(
+                            last_sh_end, last_sh_end_lf, n, sh_ls, skip_first=False
+                        )
+                        if sh2_norm:
+                            if out_chars:
+                                sep_ln = sh2_lines[0]
+                                append_ch(_YAML_TOKEN_SEP)
+                                extend_ln([sep_ln, sep_ln, sep_ln])
+                            append_ch(sh2_norm)
+                            extend_ln(sh2_lines)
                 if stop_at_dedent is not None and block_stop_pos is not None and not revisit_flow_close:
                     if _dedent_multiline_colon:
                         break
@@ -1868,6 +1963,7 @@ def _normalize_yaml_workflow_stdlib_core(
                 pending_parent_indent = None
                 pending_amp_colon_parent = None
                 amp_colon_parent_indent = None
+                pending_amp_block_col = None
                 block_val_on_line = False
             prev_was_json_like = False
             at_doc_start = False
@@ -2295,6 +2391,7 @@ def _normalize_yaml_workflow_stdlib_core(
             dq_post_dedent_until = max(dq_post_dedent_until, i)
         if not terminated_by_colon:
             pending_parent_indent = None
+            pending_amp_block_col = None
             line_key_col = None
 
     if stop_at_dedent is not None and block_stop_pos is not None:
@@ -2304,8 +2401,15 @@ def _normalize_yaml_workflow_stdlib_core(
             dq_post_dedent_until = max(dq_post_dedent_until, i)
     if stop_after_pos is not None and flow_depth > 0 and i > stop_after_pos:
         flow_until = max(flow_until, i)
-    ret_end = n if block_stop_pos is None else block_stop_pos
-    ret_lf = lf_line if block_stop_pos is None else block_stop_lf
+    if block_stop_pos is not None:
+        ret_end = block_stop_pos
+        ret_lf = block_stop_lf
+    elif stop_after_pos is not None:
+        ret_end = i
+        ret_lf = lf_line
+    else:
+        ret_end = n
+        ret_lf = lf_line
     return (
         "".join(out_chars),
         out_lines,
