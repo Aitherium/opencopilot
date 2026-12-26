@@ -227,7 +227,7 @@ def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -
     text = text.removeprefix("\ufeff")
     try:
         tree = ast.parse(text, filename=rel_path)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return findings
 
     ast_to_lf = _build_ast_to_lf_line_map(text) if "\r" in text else None
@@ -353,17 +353,37 @@ def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> 
     findings: list[Finding] = []
     text = text.removeprefix("\ufeff")
     lines = _split_lf_lines(text)
-    has_prt = False
+    file_has_prt = False
+    file_has_pr_head = False
+    diff_touched_prt = False
+    diff_touched_pr_head = False
+    prt_line = 1
+    pr_head_line = 1
     for idx, line in enumerate(lines, start=1):
-        if allowed_lines is not None and idx not in allowed_lines:
-            continue
+        in_diff = allowed_lines is None or idx in allowed_lines
         for sub_line in _YAML_NON_LF_BREAK_RE.split(line):
             stripped = sub_line.strip()
             if stripped.startswith("#"):
                 continue
 
-            if re.search(r"\bpull_request_target\b", sub_line):
-                has_prt = True
+            has_line_prt = bool(re.search(r"\bpull_request_target\b", sub_line))
+            if has_line_prt:
+                if not file_has_prt or (in_diff and not diff_touched_prt):
+                    prt_line = idx
+                file_has_prt = True
+                if in_diff:
+                    diff_touched_prt = True
+            if "github.event.pull_request.head" in sub_line:
+                if not file_has_pr_head or (in_diff and not diff_touched_pr_head):
+                    pr_head_line = idx
+                file_has_pr_head = True
+                if in_diff:
+                    diff_touched_pr_head = True
+
+            if not in_diff:
+                continue
+
+            if has_line_prt:
                 findings.append(
                     Finding(
                         rule_id="OCG-CI-001",
@@ -422,14 +442,14 @@ def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> 
                             cwe="CWE-829",
                         )
                     )
-    if has_prt and "github.event.pull_request.head" in text:
+    if file_has_prt and file_has_pr_head and (allowed_lines is None or diff_touched_prt or diff_touched_pr_head):
         findings.append(
             Finding(
                 rule_id="OCG-CI-005",
                 severity="critical",
                 category="ci-cd",
                 file=rel_path,
-                line=1,
+                line=pr_head_line if diff_touched_pr_head else prt_line,
                 title="`pull_request_target` combined with PR head ref checkout (pwn-request)",
                 evidence="pull_request_target + github.event.pull_request.head",
                 remediation="Never check out and execute untrusted fork code in a `pull_request_target` workflow.",
@@ -444,16 +464,18 @@ def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
     text = text.removeprefix("\ufeff")
     try:
         data = json.loads(text)
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
+        return findings
+    if not isinstance(data, dict):
         return findings
     scripts = data.get("scripts")
     if not isinstance(scripts, dict):
         return findings
-    for hook in ("preinstall", "install", "postinstall", "prepare"):
-        cmd = scripts.get(hook)
-        if not isinstance(cmd, str):
+    lifecycle_hooks = ("preinstall", "install", "postinstall", "prepare")
+    for k, v in scripts.items():
+        if not isinstance(k, str) or k not in lifecycle_hooks or not isinstance(v, str):
             continue
-        if re.search(r"\b(?:curl|wget|bash|sh\s+-c|powershell|nc|base64|eval|node\s+-e)\b", cmd, re.IGNORECASE):
+        if re.search(r"\b(?:curl|wget|bash|sh\s+-c|powershell|nc|base64|eval|node\s+-e)\b", v, re.IGNORECASE):
             findings.append(
                 Finding(
                     rule_id="OCG-SUPPLY-001",
@@ -461,8 +483,8 @@ def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
                     category="supply-chain",
                     file=rel_path,
                     line=1,
-                    title=f"Suspicious npm `{hook}` lifecycle hook executes shell/network commands",
-                    evidence=f'"{hook}": "{cmd[:120]}"',
+                    title=f"Suspicious npm `{k}` lifecycle hook executes shell/network commands",
+                    evidence=f'"{k}": "{v[:120]}"',
                     remediation="Remove network or shell execution from install lifecycle hooks.",
                     cwe="CWE-829",
                 )
@@ -956,6 +978,7 @@ def _run_local_llm_triage(
         KeyError,
         IndexError,
         TypeError,
+        RecursionError,
     ):
         return None
 

@@ -1139,4 +1139,164 @@ def test_t5_c8_03_multiline_python_ast_call_caught_in_diff_mode(tmp_path: Path) 
     assert ("runner_cr.py", "OCG-PY-003", 6) in got, f"missing runner_cr.py OCG-PY-003 at line 6: {got}"
 
 
+def test_t5_c10_01_pwn_request_detected_when_pr_adds_head_checkout_to_existing_prt_workflow(
+    tmp_path: Path,
+) -> None:
+    """T5-C10-01: Adding PR head checkout to an existing pull_request_target workflow must emit OCG-CI-005 in --diff."""
+    import sys
 
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    repo = tmp_path / "repo_pwn_request"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+
+    wf_dir = repo / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    labeler = wf_dir / "labeler.yml"
+    labeler.write_text(
+        "name: Labeler\n"
+        "on: pull_request_target\n"
+        "jobs:\n"
+        "  label:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo labeling\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base safe prt workflow"], check=True)
+
+    # 1. Negative check: unrelated edit and comment-only mention must NOT trigger OCG-CI-005
+    labeler.write_text(
+        "name: Labeler\n"
+        "on: pull_request_target\n"
+        "jobs:\n"
+        "  label:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      # Never use github.event.pull_request.head here\n"
+        "      - run: echo labeling v2\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "safe comment edit"], check=True)
+
+    proc_safe = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_safe.returncode == 0, f"unexpected finding on safe edit: {proc_safe.stdout} {proc_safe.stderr}"
+    safe_payload = json.loads(proc_safe.stdout)
+    assert safe_payload["finding_count"] == 0
+
+    # 2. Positive check: PR adds actions/checkout@v4 with github.event.pull_request.head.sha + run: npm test
+    labeler.write_text(
+        "name: Labeler\n"
+        "on: pull_request_target\n"
+        "jobs:\n"
+        "  label:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      # Never use github.event.pull_request.head here\n"
+        "      - run: echo labeling v2\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          ref: ${{ github.event.pull_request.head.sha }}\n"
+        "      - run: npm test\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pwn-request checkout"], check=True)
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: {proc.stdout} {proc.stderr}"
+    payload = json.loads(proc.stdout)
+    ci005 = [f for f in payload["findings"] if f["rule_id"] == "OCG-CI-005"]
+    assert len(ci005) == 1, f"expected 1 OCG-CI-005 finding, got: {payload['findings']}"
+    assert ci005[0]["severity"] == "critical"
+    assert ci005[0]["file"] == ".github/workflows/labeler.yml"
+    assert ci005[0]["line"] == 11
+
+
+def test_t5_c10_02_non_object_package_json_and_deep_ast_do_not_crash_guard(
+    tmp_path: Path,
+) -> None:
+    """T5-C10-02: Non-object package.json and deep Python AST must not crash guard or hide findings/SARIF."""
+    import sys
+
+    from opencopilot.guard import _scan_package_json, _scan_python_ast
+
+    # Direct unit checks for all non-object JSON shapes and deep Python AST RecursionError
+    for raw in ("[]", "null", '"hi"', "123", "true"):
+        assert _scan_package_json("package.json", raw) == []
+    assert _scan_package_json("package.json", json.dumps({"scripts": ["not-a-dict"]})) == []
+    assert _scan_package_json("package.json", json.dumps({"scripts": {"postinstall": 123}})) == []
+    deep_py = "x = " + "1" + "+1" * 10000 + "\n"
+    assert _scan_python_ast("deep.py", deep_py, None) == []
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    for idx, raw_json in enumerate(("[]", "null", '"hi"', "123")):
+        repo = tmp_path / f"repo_pkg_{idx}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        (repo / "package.json").write_text(raw_json + "\n", encoding="utf-8")
+        (repo / "z_evil.py").write_text("eval('pwned')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add non-object pkg and evil"], check=True)
+
+        sarif_out = tmp_path / f"out_{idx}.sarif"
+        proc_diff = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-m",
+                "opencopilot.cli",
+                "guard",
+                str(repo),
+                "--diff",
+                "HEAD~1...HEAD",
+                "--format",
+                "json",
+                "--sarif",
+                str(sarif_out),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_diff.returncode == 1, f"{raw_json} --diff: rc={proc_diff.returncode} out={proc_diff.stdout} err={proc_diff.stderr}"
+        diff_payload = json.loads(proc_diff.stdout)
+        assert any(f["file"] == "z_evil.py" and f["rule_id"] == "OCG-PY-001" for f in diff_payload["findings"])
+        assert sarif_out.is_file(), f"SARIF file not written for {raw_json}"
+        sarif_doc = json.loads(sarif_out.read_text(encoding="utf-8"))
+        assert sarif_doc["version"] == "2.1.0"
+        assert any(r["ruleId"] == "OCG-PY-001" for r in sarif_doc["runs"][0]["results"])
+
+        proc_full = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_full.returncode == 1, f"{raw_json} full: rc={proc_full.returncode} out={proc_full.stdout} err={proc_full.stderr}"
+        full_payload = json.loads(proc_full.stdout)
+        assert any(f["file"] == "z_evil.py" and f["rule_id"] == "OCG-PY-001" for f in full_payload["findings"])
