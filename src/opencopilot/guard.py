@@ -660,6 +660,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
     prev_was_json_like = False
     at_doc_start = True
     no_close_until: dict[str, int] = {'"': -1, "'": -1}
+    amp_non_quote_until = -1
 
     eol_search = _YAML_EOL_RE.search
     flow_plain_search = _YAML_FLOW_PLAIN_STOP_RE.search
@@ -792,7 +793,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if flow_depth == 0:
                 pending_parent_indent = col
                 line_key_col = None
-            prev_was_json_like = False
+            prev_was_json_like = flow_depth > 0
             at_doc_start = False
             i += 1
             continue
@@ -818,15 +819,31 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if flow_depth == 0 and line_key_col is None:
                 line_key_col = col
             k = i + 1
+            first_colon = -1
             while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
-                if text[k] == ":" and (
-                    k + 1 == n
-                    or text[k + 1] in (" ", "\t")
-                    or text[k + 1] in _YAML_LINE_BREAKS
-                    or (flow_depth > 0 and (text[k + 1] in _YAML_FLOW_INDICATORS or text[k + 1] in ('"', "'")))
-                ):
-                    break
+                if text[k] == ":":
+                    if (
+                        (flow_depth > 0 and k < amp_non_quote_until)
+                        or k + 1 == n
+                        or text[k + 1] in (" ", "\t")
+                        or text[k + 1] in _YAML_LINE_BREAKS
+                        or (
+                            flow_depth > 0
+                            and (text[k + 1] in _YAML_FLOW_INDICATORS or text[k + 1] in ('"', "'"))
+                        )
+                    ):
+                        break
+                    if flow_depth > 0 and first_colon < 0:
+                        first_colon = k
                 k += 1
+            else:
+                if first_colon >= 0:
+                    q_pos = k
+                    while q_pos < n and text[q_pos] in (" ", "\t"):
+                        q_pos += 1
+                    if q_pos >= n or text[q_pos] not in ('"', "'"):
+                        amp_non_quote_until = max(amp_non_quote_until, k)
+                        k = first_colon
             prev_was_json_like = flow_depth > 0
             i = k
             continue
@@ -864,7 +881,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 k = i + 1
                 while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
                     k += 1
-            prev_was_json_like = False
+            prev_was_json_like = flow_depth > 0
             i = k
             continue
 

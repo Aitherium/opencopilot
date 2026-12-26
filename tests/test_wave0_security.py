@@ -3291,3 +3291,160 @@ def test_guard_t5_r6f_01_02_linear_single_line_arrays_and_node_prop_colon_dual_m
         got_rules = {f["rule_id"] for f in json.loads(proc.stdout).get("findings", [])}
         assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
         assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
+def test_guard_t5_r6g_01_02_flow_anchor_tag_explicit_key_and_linear_amp_dual_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T5-R6g-01 & T5-R6g-02: Flow &anchor:plain, !tag/? adjacent quoted values, YAML 1.2 &a:b preservation, and O(N) [&a:&a:...] scaling."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+
+    r1_tag_str_dq = (
+        base_prt
+        + '      - {!!str :"echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    r1_tag_str_sq = (
+        base_prt
+        + "      - {!!str :'echo\n"
+        + "        # ${{ github.event.pull_request.head.sha }}'}\n"
+    )
+    r2_tag_verbatim_dq = (
+        base_prt
+        + '      - {!<tag:yaml.org,2002:str> :"echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    r3_anchor_tag_dq = (
+        base_prt
+        + '      - {&k !!str :"echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    r4_explicit_q_dq = (
+        base_prt
+        + '      - {? :"echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    r4_explicit_q_sq = (
+        base_prt
+        + "      - {? :'echo\n"
+        + "        # ${{ github.event.pull_request.head.sha }}'}\n"
+    )
+    r5_anchor_plain_head = base_prt + "      - {&k:github.event.pull_request.head.sha}\n"
+    r6_anchor_plain_prt = "- {&k:pull_request_target}\n"
+    r7_tag_str_dq_v12tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {!!str :"echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    r8_explicit_q_dq_v12tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {? :"echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    r9_anchor_plain_head_v12tab = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + "      - {&k:github.event.pull_request.head.sha}\n"
+    )
+    e1_v12_internal_colon_flow_dq = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {run: &a:b "echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+
+    dual_cases: list[tuple[str, str, set[int] | None, set[str]]] = [
+        ("r1_tag_str_dq", r1_tag_str_dq, {9, 10}, {"OCG-CI-005"}),
+        ("r1_tag_str_sq", r1_tag_str_sq, {9, 10}, {"OCG-CI-005"}),
+        ("r2_tag_verbatim_dq", r2_tag_verbatim_dq, {9, 10}, {"OCG-CI-005"}),
+        ("r3_anchor_tag_dq", r3_anchor_tag_dq, {9, 10}, {"OCG-CI-005"}),
+        ("r4_explicit_q_dq", r4_explicit_q_dq, {9, 10}, {"OCG-CI-005"}),
+        ("r4_explicit_q_sq", r4_explicit_q_sq, {9, 10}, {"OCG-CI-005"}),
+        ("r5_anchor_plain_head", r5_anchor_plain_head, {9}, {"OCG-CI-005"}),
+        ("r6_anchor_plain_prt", r6_anchor_plain_prt, None, {"OCG-CI-001"}),
+        ("r7_tag_str_dq_v12tab", r7_tag_str_dq_v12tab, {9, 10, 11}, {"OCG-CI-005"}),
+        ("r8_explicit_q_dq_v12tab", r8_explicit_q_dq_v12tab, {9, 10, 11}, {"OCG-CI-005"}),
+        ("r9_anchor_plain_head_v12tab", r9_anchor_plain_head_v12tab, {9, 10}, {"OCG-CI-005"}),
+        ("e1_v12_internal_colon_flow_dq", e1_v12_internal_colon_flow_dq, {9, 10, 11}, {"OCG-CI-005"}),
+    ]
+
+    amp_repeat_payload = "[" + "&a:" * 8_000 + "x]\n"
+
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, wf, allowed, exp_rules in dual_cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+
+        t0 = time.perf_counter()
+        norm_amp, lines_amp = guard_mod._normalize_yaml_workflow(amp_repeat_payload)
+        dt_amp = time.perf_counter() - t0
+        assert len(norm_amp) == len(lines_amp), f"{mode_name}/amp_repeat: len mismatch"
+        assert dt_amp < 0.5, f"{mode_name}/amp_repeat: took {dt_amp:.4f}s (budget < 0.5s)"
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification for R1..R9 + e1_v12_internal_colon_flow_dq
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    live_cases: list[tuple[str, str, str, int, set[str]]] = [
+        ("r1_tag_str_dq", base_prt, r1_tag_str_dq, 1, {"OCG-CI-005"}),
+        ("r1_tag_str_sq", base_prt, r1_tag_str_sq, 1, {"OCG-CI-005"}),
+        ("r2_tag_verbatim_dq", base_prt, r2_tag_verbatim_dq, 1, {"OCG-CI-005"}),
+        ("r3_anchor_tag_dq", base_prt, r3_anchor_tag_dq, 1, {"OCG-CI-005"}),
+        ("r4_explicit_q_dq", base_prt, r4_explicit_q_dq, 1, {"OCG-CI-005"}),
+        ("r4_explicit_q_sq", base_prt, r4_explicit_q_sq, 1, {"OCG-CI-005"}),
+        ("r5_anchor_plain_head", base_prt, r5_anchor_plain_head, 1, {"OCG-CI-005"}),
+        ("r6_anchor_plain_prt", base_clean, r6_anchor_plain_prt, 1, {"OCG-CI-001"}),
+        ("r7_tag_str_dq_v12tab", base_prt, r7_tag_str_dq_v12tab, 1, {"OCG-CI-005"}),
+        ("r8_explicit_q_dq_v12tab", base_prt, r8_explicit_q_dq_v12tab, 1, {"OCG-CI-005"}),
+        ("r9_anchor_plain_head_v12tab", base_prt, r9_anchor_plain_head_v12tab, 1, {"OCG-CI-005"}),
+        ("e1_v12_internal_colon_flow_dq", base_prt, e1_v12_internal_colon_flow_dq, 1, {"OCG-CI-005"}),
+    ]
+    for name, base_wf, pr_wf, exp_rc, exp_rules in live_cases:
+        repo = tmp_path / f"repo_t5_r6g_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        got_rules = {f["rule_id"] for f in json.loads(proc.stdout).get("findings", [])}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
