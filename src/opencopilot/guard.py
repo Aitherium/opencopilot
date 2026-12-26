@@ -191,7 +191,6 @@ def _is_text_file(path: Path, max_bytes: int = 1_000_000) -> bool:
 
 
 _AST_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
-_YAML_NON_LF_BREAK_RE = re.compile(r"[\r\x85\u2028\u2029]")
 
 
 def _split_lf_lines(text: str) -> list[str]:
@@ -371,7 +370,6 @@ _YAML_SIMPLE_ESCAPES: dict[str, str] = {
     "P": "\u2029",
 }
 _YAML_LINE_BREAKS = frozenset("\n\r\x85\u2028\u2029")
-_YAML_EOL_RE = re.compile(r"[\n\r\x85\u2028\u2029]")
 _YAML_FORBIDDEN_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f]")
 _YAML_V12_NON_LF_RE = re.compile(r"[\x85\u2028\u2029]")
 _YAML_MAX_PARSE_EVENTS = 250_000
@@ -513,20 +511,22 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
     i = 0
     lf_line = 1
     while i < n:
-        m = _YAML_EOL_RE.search(text, i)
-        line_end = n if m is None else m.start()
-        if line_end < n:
-            next_i, next_lf = _advance_yaml_linebreak(text, line_end, lf_line, n)
-            brk = text[line_end:next_i]
-        else:
+        m = _AST_NEWLINE_RE.search(text, i)
+        if m is None:
+            line_end = n
             next_i, next_lf = n, lf_line
             brk = ""
+        else:
+            line_end = m.start()
+            next_i = m.end()
+            brk = m.group(0)
+            next_lf = lf_line + (0 if brk == "\r" else 1)
 
         line = text[i:line_end]
         if line.startswith(("---", "...")) and (len(line) == 3 or line[3] in (" ", "\t")):
             saw_opener = False
 
-        if not saw_opener and line.lstrip(" \t").startswith("#"):
+        if not saw_opener and line.lstrip(" \t").startswith("#") and not _YAML_V12_NON_LF_RE.search(line):
             filtered_parts.append(brk)
             if brk:
                 raw_chunks.append("\n")
@@ -592,45 +592,32 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
     # Strip leading UTF-8 BOM before offset table construction and yaml.scan()
     # to prevent CSafeLoader's off-by-1 mark.index shift on BOM-prefixed inputs.
     work_text = text.removeprefix("\ufeff")
-    s1 = _YAML_FORBIDDEN_CTRL_RE.sub(" ", work_text)
+    if _YAML_V12_NON_LF_RE.search(work_text) or _YAML_FORBIDDEN_CTRL_RE.search(work_text):
+        return None
 
-    def _scan_scalar_tokens(src: str) -> list[Any] | None:
-        scalars: list[Any] = []
-        event_count = 0
-        tok_count = 0
-        try:
-            for _ in yaml_mod.parse(src, Loader=csafe_loader):
-                event_count += 1
-                if event_count > _YAML_MAX_PARSE_EVENTS:
-                    return None
-            prev_tok: Any = None
-            for tok in yaml_mod.scan(src, Loader=csafe_loader):
-                tok_count += 1
-                if tok_count > _YAML_MAX_PARSE_EVENTS:
-                    return None
-                if (
-                    isinstance(prev_tok, (yaml_mod.AnchorToken, yaml_mod.AliasToken, yaml_mod.TagToken))
-                    and prev_tok.end_mark.index == tok.start_mark.index
-                    and isinstance(tok, (yaml_mod.ScalarToken, yaml_mod.KeyToken, yaml_mod.ValueToken))
-                ):
-                    return None
-                if isinstance(tok, yaml_mod.ScalarToken):
-                    scalars.append(tok)
-                prev_tok = tok
-        except (yaml_mod.YAMLError, RecursionError, MemoryError):
-            return None
-        return scalars
-
-    tokens = _scan_scalar_tokens(s1)
-    if tokens is not None:
-        work_text = s1
-    elif _YAML_V12_NON_LF_RE.search(s1):
-        s2 = _YAML_V12_NON_LF_RE.sub(" ", s1)
-        tokens = _scan_scalar_tokens(s2)
-        if tokens is None:
-            return None
-        work_text = s2
-    else:
+    tokens: list[Any] = []
+    event_count = 0
+    tok_count = 0
+    try:
+        for _ in yaml_mod.parse(work_text, Loader=csafe_loader):
+            event_count += 1
+            if event_count > _YAML_MAX_PARSE_EVENTS:
+                return None
+        prev_tok: Any = None
+        for tok in yaml_mod.scan(work_text, Loader=csafe_loader):
+            tok_count += 1
+            if tok_count > _YAML_MAX_PARSE_EVENTS:
+                return None
+            if (
+                isinstance(prev_tok, (yaml_mod.AnchorToken, yaml_mod.AliasToken, yaml_mod.TagToken))
+                and prev_tok.end_mark.index == tok.start_mark.index
+                and isinstance(tok, (yaml_mod.ScalarToken, yaml_mod.KeyToken, yaml_mod.ValueToken))
+            ):
+                return None
+            if isinstance(tok, yaml_mod.ScalarToken):
+                tokens.append(tok)
+            prev_tok = tok
+    except (yaml_mod.YAMLError, RecursionError, MemoryError):
         return None
 
     lf_offsets = [idx for idx, ch in enumerate(work_text) if ch == "\n"]
@@ -771,12 +758,12 @@ def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> 
     for idx, line in enumerate(lines, start=1):
         if allowed_lines is not None and idx not in allowed_lines:
             continue
-        for sub_line in _YAML_NON_LF_BREAK_RE.split(line):
-            stripped = sub_line.strip()
-            if stripped.startswith("#"):
+        for cr_line in line.split("\r"):
+            stripped = cr_line.strip()
+            if cr_line.lstrip(" \t").startswith("#") and not _YAML_V12_NON_LF_RE.search(cr_line):
                 continue
 
-            if re.search(r"\bpermissions:\s*write-all\b", sub_line):
+            if re.search(r"\bpermissions:\s*write-all\b", cr_line):
                 findings.append(
                     Finding(
                         rule_id="OCG-CI-002",
@@ -790,7 +777,7 @@ def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> 
                         cwe="CWE-250",
                     )
                 )
-            if GHA_UNTRUSTED_EXPR.search(sub_line):
+            if GHA_UNTRUSTED_EXPR.search(cr_line):
                 findings.append(
                     Finding(
                         rule_id="OCG-CI-003",
@@ -804,23 +791,24 @@ def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> 
                         cwe="CWE-78",
                     )
                 )
-            m = GHA_USES_RE.match(sub_line)
-            if m:
-                action_ref, tag = m.group(1), m.group(2)
-                if not action_ref.startswith("./") and not SHA40_RE.match(tag) and not action_ref.startswith("actions/"):
-                    findings.append(
-                        Finding(
-                            rule_id="OCG-CI-004",
-                            severity="medium",
-                            category="supply-chain",
-                            file=rel_path,
-                            line=idx,
-                            title=f"Third-party GitHub Action `{action_ref}@{tag}` not pinned to a full commit SHA",
-                            evidence=stripped[:140],
-                            remediation="Pin third-party actions to an immutable 40-character commit SHA.",
-                            cwe="CWE-829",
+            for uses_seg in _YAML_V12_NON_LF_RE.split(cr_line):
+                m = GHA_USES_RE.match(uses_seg)
+                if m:
+                    action_ref, tag = m.group(1), m.group(2)
+                    if not action_ref.startswith("./") and not SHA40_RE.match(tag) and not action_ref.startswith("actions/"):
+                        findings.append(
+                            Finding(
+                                rule_id="OCG-CI-004",
+                                severity="medium",
+                                category="supply-chain",
+                                file=rel_path,
+                                line=idx,
+                                title=f"Third-party GitHub Action `{action_ref}@{tag}` not pinned to a full commit SHA",
+                                evidence=uses_seg.strip()[:140],
+                                remediation="Pin third-party actions to an immutable 40-character commit SHA.",
+                                cwe="CWE-829",
+                            )
                         )
-                    )
     if file_has_prt and file_has_pr_head and (allowed_lines is None or diff_touched_prt or diff_touched_pr_head):
         ci005_line = (
             touched_pr_head_line

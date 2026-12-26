@@ -10125,3 +10125,226 @@ def test_guard_t5_r6s_fail_closed_layer2_contract_and_r6r_01_to_03(
         need_diff = {"OCG-CI-005"} if "OCG-CI-005" in exp_rules else exp_rules
         assert need_diff.issubset(got_rules), f"live {name}: got={got_rules} need={need_diff}"
 
+
+def test_guard_t5_r6t_yaml12_non_lf_and_ctrl_char_bypasses_dual_mode_and_live_git(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T5-R6s-01 & T5-R6s-02: YAML 1.2 non-LF (\\x85/\\u2028/\\u2029) & ctrl-char bypasses in L1, L2, and live-git."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+    has_csafe = orig_loader() is not None
+
+    base_push = (
+        "name: Base\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+
+    bypass_4_json = (
+        '{"a": "x\u2028---\u2028#", "on": "pull_request_target", "jobs": {"j": {"runs-on": "ubuntu-latest", '
+        '"steps": [{"run": "echo ${{ github.event.pull_request.head.ref }}"}]}}}\n'
+    )
+    # Confirm BYPASS_4 is valid RFC-8259 JSON (and therefore valid YAML 1.2)
+    assert json.loads(bypass_4_json)["on"] == "pull_request_target"
+
+    # (name, base_wf, pr_wf, exp_full_rules, exp_diff_rules)
+    vectors: list[tuple[str, str, str, set[str], set[str]]] = [
+        # Reviewer 56: BYPASS_1 / 1b / 1c / 2 / 3 / 4 (RFC-8259 JSON) / 5 / 6 + USES_U2028
+        (
+            "BYPASS_1_flow_u2028_all_rules",
+            base_push,
+            '{a: x\u2028#, on: pull_request_target, permissions: write-all, jobs: {j: {runs-on: ubuntu-latest, steps: [{run: "echo ${{ github.event.pull_request.head.ref }}"}]}}\n}\n',
+            {"OCG-CI-001", "OCG-CI-002", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-001", "OCG-CI-002", "OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "BYPASS_1b_flow_u2029_all_rules",
+            base_push,
+            '{a: x\u2029#, on: pull_request_target, permissions: write-all, jobs: {j: {runs-on: ubuntu-latest, steps: [{run: "echo ${{ github.event.pull_request.head.ref }}"}]}}\n}\n',
+            {"OCG-CI-001", "OCG-CI-002", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-001", "OCG-CI-002", "OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "BYPASS_1c_flow_x85_all_rules",
+            base_push,
+            '{a: x\x85#, on: pull_request_target, permissions: write-all, jobs: {j: {runs-on: ubuntu-latest, steps: [{run: "echo ${{ github.event.pull_request.head.ref }}"}]}}\n}\n',
+            {"OCG-CI-001", "OCG-CI-002", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-001", "OCG-CI-002", "OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "BYPASS_2_block_u2028_docreset_pwn",
+            base_prt,
+            base_prt + '      - run: |\n          echo "ok\u2028---\u2028#"; git checkout ${{ github.event.pull_request.head.ref }}\n',
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "BYPASS_3_plain_u2028_hash_pwn",
+            base_prt,
+            base_prt + "      - run: echo ok\u2028#; git checkout ${{ github.event.pull_request.head.ref }}\n",
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "BYPASS_4_rfc8259_json_u2028_docreset",
+            base_push,
+            bypass_4_json,
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "BYPASS_5_dq_docmarker_u2028",
+            base_push,
+            '{a: "hello\n---\u2028#", on: pull_request_target, jobs: {j: {runs-on: ubuntu-latest, steps: [{run: "echo ${{ github.event.pull_request.head.ref }}"}]}}}\n',
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "BYPASS_6_flow_key_u2028",
+            base_push,
+            '{a\u2028#: 1, on: pull_request_target, jobs: {j: {runs-on: ubuntu-latest, steps: [{run: "echo ${{ github.event.pull_request.head.ref }}"}]}}}\n',
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "USES_u2028_after_comment",
+            base_push,
+            base_push + "# cmt\u2028- uses: evil/act@main\n",
+            {"OCG-CI-004"},
+            {"OCG-CI-004"},
+        ),
+        # Reviewer 55: wf2 / wf3 / wf4 (T5-R6s-01) and ctrl_7f / ctrl_0c (T5-R6s-02)
+        (
+            "wf2_pr_u2028_hash",
+            base_prt,
+            base_prt + "      - run: echo\u2028#${{ github.event.pull_request.head.ref }}\n",
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "wf3_pr_dq_u2028_docmarker",
+            base_prt,
+            base_prt + '      - run: "echo hi\u2028---\n        #${{ github.event.pull_request.head.ref }}\n        "\n',
+            {"OCG-CI-001", "OCG-CI-005"},
+            {"OCG-CI-005"},
+        ),
+        (
+            "wf4_pr_block_u2028_docmarker",
+            base_prt,
+            base_prt + "      - run: |\n          echo hi\u2028---\n          #${{ github.event.pull_request.head.ref }}\n",
+            {"OCG-CI-001", "OCG-CI-005"},
+            {"OCG-CI-005"},
+        ),
+        (
+            "ctrl_7f_before_hash",
+            base_prt,
+            base_prt + "      - run: echo\x7f#${{ github.event.pull_request.head.ref }}\n",
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-003", "OCG-CI-005"},
+        ),
+        (
+            "ctrl_0c_before_hash",
+            base_prt,
+            base_prt + "      - run: echo\x0c#${{ github.event.pull_request.head.ref }}\n",
+            {"OCG-CI-001", "OCG-CI-003", "OCG-CI-005"},
+            {"OCG-CI-003", "OCG-CI-005"},
+        ),
+    ]
+
+    full_line_cmt_ctrl = (
+        "# pull_request_target\n"
+        "# permissions: write-all\n"
+        "# - uses: evil/act@main\n"
+        "# ${{ github.event.pull_request.head.ref }}\n"
+        "name: CI\n"
+        "on: push\n"
+    )
+    inline_cmt_ctrl = "name: CI\non: push  # pull_request_target\n"
+    u2028_cmt_ctrl = "# safe comment\u2028pull_request_target:\n"
+    bare_cr_cmt_ctrl = "# safe comment\rpull_request_target:\n"
+
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        in_layer2 = mode_name == "stdlib_only" or not has_csafe
+
+        # Verify all 14 bypass vectors
+        for name, _base, wf, exp_full, _exp_diff in vectors:
+            norm, lmap = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(lmap), f"{mode_name}/{name}: len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, None)}
+            assert exp_full.issubset(got), f"{mode_name}/{name}: got={got} missing={exp_full - got}"
+
+        # Regression controls
+        assert guard_mod._scan_workflow(".github/workflows/ci.yml", full_line_cmt_ctrl, None) == [], (
+            f"{mode_name}/full_line_cmt_ctrl FP"
+        )
+        inline_got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", inline_cmt_ctrl, None)}
+        assert inline_got == ({"OCG-CI-001"} if in_layer2 else set()), f"{mode_name}/inline_cmt_ctrl: got={inline_got}"
+
+        for lb_name, lb_wf in (("u2028_cmt_ctrl", u2028_cmt_ctrl), ("bare_cr_cmt_ctrl", bare_cr_cmt_ctrl)):
+            lb_got = {(f.rule_id, f.line) for f in guard_mod._scan_workflow(".github/workflows/ci.yml", lb_wf, {1})}
+            assert lb_got == {("OCG-CI-001", 1)}, f"{mode_name}/{lb_name}: got={lb_got}"
+
+        # O(N) scaling with \u2028 and \x7f payloads
+        for scale_name, payload in (
+            ("u2028_20k_lines", "# cmt\u2028x\n" * 20_000),
+            ("ctrl7f_20k_lines", "a: b\x7f#c\n" * 20_000),
+        ):
+            t0 = time.perf_counter()
+            dn, dl = guard_mod._normalize_yaml_workflow(payload)
+            dt = time.perf_counter() - t0
+            assert len(dn) == len(dl) and dt < 0.25, f"{mode_name}/{scale_name}: dt={dt:.4f}s"
+
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification across all 14 bypass vectors
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    for name, base_wf, pr_wf, _exp_full, exp_diff in vectors:
+        repo = tmp_path / f"repo_t5_r6t_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        cmd = [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"]
+        if exp_diff == {"OCG-CI-004"}:
+            cmd.extend(["--fail-on", "medium"])
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1, f"live {name}: rc={proc.returncode} out={proc.stdout} err={proc.stderr}"
+        got_rules = {f["rule_id"] for f in json.loads(proc.stdout).get("findings", [])}
+        assert exp_diff.issubset(got_rules), f"live {name}: got={got_rules} missing={exp_diff - got_rules}"
