@@ -949,3 +949,194 @@ def test_r8_02b_guard_diff_preserves_line_number_parity_for_non_lf_regex_ast_and
     }
 
 
+def test_t5_c8_01_utf8_bom_does_not_bypass_ast_package_json_or_workflow_rules(
+    tmp_path: Path,
+) -> None:
+    """T5-C8-01: Leading UTF-8 BOM must not disable Python AST, package.json, or line-1 workflow rules."""
+    import sys
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    repo = tmp_path / "repo_bom"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+    bom = b"\xef\xbb\xbf"
+    py_body = (
+        b"import os, pickle, subprocess, yaml\n"
+        b"eval(user_input)\n"
+        b"os.system(cmd)\n"
+        b"subprocess.run(cmd, shell=True)\n"
+        b"pickle.loads(raw)\n"
+        b"yaml.load(doc)\n"
+    )
+    (repo / "bom_all_ast.py").write_bytes(bom + py_body)
+
+    pkg_body = json.dumps(
+        {"name": "bom-pkg", "scripts": {"postinstall": "node -e \"require('child_process')\""}}
+    ).encode("utf-8")
+    (repo / "package.json").write_bytes(bom + pkg_body + b"\n")
+
+    wf_dir = repo / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "bom.yml").write_bytes(bom + b"uses: evil/unpinned@main\n")
+
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "bom payloads"], check=True)
+
+    expected = {
+        ("bom_all_ast.py", "OCG-PY-001", 2),
+        ("bom_all_ast.py", "OCG-PY-002", 3),
+        ("bom_all_ast.py", "OCG-PY-003", 4),
+        ("bom_all_ast.py", "OCG-PY-004", 5),
+        ("bom_all_ast.py", "OCG-PY-005", 6),
+        ("package.json", "OCG-SUPPLY-001", 1),
+        (".github/workflows/bom.yml", "OCG-CI-004", 1),
+    }
+
+    for mode_args in (
+        ["--diff", "HEAD~1...HEAD", "--fail-on", "medium", "--format", "json"],
+        ["--fail-on", "medium", "--format", "json"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), *mode_args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 1, f"{mode_args}: expected rc=1, got {proc.returncode}: {proc.stdout} {proc.stderr}"
+        payload = json.loads(proc.stdout)
+        got = {(f["file"], f["rule_id"], f["line"]) for f in payload["findings"]}
+        assert expected.issubset(got), f"{mode_args}: missing {expected - got}; got={got}"
+
+
+def test_t5_c8_02_symlink_loops_and_outside_symlinks_handled_safely(tmp_path: Path) -> None:
+    """T5-C8-02: Circular symlinks must not crash --diff (rc=2) and full scan must not follow outside symlinks."""
+    import sys
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+
+    # Part 1: Circular file and directory symlinks + -diff fallback + malicious secret.py
+    repo = tmp_path / "repo_loops"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    (repo / ".gitattributes").write_text("* -diff\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+    os.symlink("loop_b.py", repo / "loop_a.py")
+    os.symlink("loop_a.py", repo / "loop_b.py")
+    os.symlink("dir_b", repo / "dir_a")
+    os.symlink("dir_a", repo / "dir_b")
+    (repo / "secret.py").write_text("eval(user_input)\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "loops plus evil"], check=True)
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1 (not 2), got {proc.returncode}: {proc.stdout} {proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert any(f["file"] == "secret.py" and f["rule_id"] == "OCG-PY-001" for f in payload["findings"])
+
+    # Part 2: Full scan must skip symlinks pointing outside repo_root (no content disclosure)
+    outside = tmp_path / "outside.py"
+    outside.write_text('eval("OUTSIDE_SECRET_CONTENT_99999")\n', encoding="utf-8")
+    full_repo = tmp_path / "repo_outside_symlink"
+    full_repo.mkdir()
+    os.symlink(str(outside), full_repo / "link.py")
+
+    proc_full = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(full_repo), "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_full.returncode == 0, f"expected rc=0, got {proc_full.returncode}: {proc_full.stdout} {proc_full.stderr}"
+    full_payload = json.loads(proc_full.stdout)
+    assert full_payload["scanned_files"] == 0
+    assert full_payload["finding_count"] == 0
+    assert "OUTSIDE_SECRET_CONTENT_99999" not in proc_full.stdout
+
+
+def test_t5_c8_03_multiline_python_ast_call_caught_in_diff_mode(tmp_path: Path) -> None:
+    """T5-C8-03: Adding shell=True on a subsequent line of an existing multiline subprocess call must be caught in --diff."""
+    import sys
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    repo = tmp_path / "repo_multiline_ast"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+
+    (repo / "runner.py").write_bytes(
+        b"import subprocess\n"
+        b"def go(cmd):\n"
+        b"    return subprocess.run(\n"
+        b"        cmd,\n"
+        b"        check=True,\n"
+        b"    )\n"
+    )
+    (repo / "runner_cr.py").write_bytes(
+        b"# prefix\rcomment\n"
+        b"import subprocess\n"
+        b"def go(cmd):\n"
+        b"    return subprocess.run(\n"
+        b"        cmd,\n"
+        b"        check=True,\n"
+        b"    )\n"
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "safe multiline calls"], check=True)
+
+    (repo / "runner.py").write_bytes(
+        b"import subprocess\n"
+        b"def go(cmd):\n"
+        b"    return subprocess.run(\n"
+        b"        cmd,\n"
+        b"        shell=True,\n"
+        b"        check=True,\n"
+        b"    )\n"
+    )
+    (repo / "runner_cr.py").write_bytes(
+        b"# prefix\rcomment\n"
+        b"import subprocess\n"
+        b"def go(cmd):\n"
+        b"    return subprocess.run(\n"
+        b"        cmd,\n"
+        b"        shell=True,\n"
+        b"        check=True,\n"
+        b"    )\n"
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add shell=True inside multiline call"], check=True)
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: {proc.stdout} {proc.stderr}"
+    payload = json.loads(proc.stdout)
+    got = {(f["file"], f["rule_id"], f["line"]) for f in payload["findings"]}
+    assert ("runner.py", "OCG-PY-003", 5) in got, f"missing runner.py OCG-PY-003 at line 5: {got}"
+    assert ("runner_cr.py", "OCG-PY-003", 6) in got, f"missing runner_cr.py OCG-PY-003 at line 6: {got}"
+
+
+

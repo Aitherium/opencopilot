@@ -224,23 +224,32 @@ def _build_ast_to_lf_line_map(text: str) -> list[int]:
 
 def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -> list[Finding]:
     findings: list[Finding] = []
+    text = text.removeprefix("\ufeff")
     try:
         tree = ast.parse(text, filename=rel_path)
     except SyntaxError:
         return findings
 
     ast_to_lf = _build_ast_to_lf_line_map(text) if "\r" in text else None
+
+    def _map_ast_line(raw: int) -> int:
+        if ast_to_lf is not None and 0 < raw < len(ast_to_lf):
+            return ast_to_lf[raw]
+        return raw
+
     lines = _split_lf_lines(text)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         raw_lineno = getattr(node, "lineno", 1)
-        if ast_to_lf is not None and 0 < raw_lineno < len(ast_to_lf):
-            lineno = ast_to_lf[raw_lineno]
-        else:
-            lineno = raw_lineno
-        if allowed_lines is not None and lineno not in allowed_lines:
+        raw_end_lineno = getattr(node, "end_lineno", None) or raw_lineno
+        start_lf = _map_ast_line(raw_lineno)
+        end_lf = _map_ast_line(raw_end_lineno)
+        if allowed_lines is not None and not any(
+            ln in allowed_lines for ln in range(start_lf, max(start_lf, end_lf) + 1)
+        ):
             continue
+        lineno = start_lf
 
         func_name = ""
         if isinstance(node.func, ast.Name):
@@ -282,15 +291,22 @@ def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -
         elif func_name.startswith("subprocess."):
             for kw in node.keywords:
                 if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    kw_raw = getattr(kw, "lineno", None) or raw_lineno
+                    kw_lineno = _map_ast_line(kw_raw)
+                    kw_snippet = (
+                        lines[kw_lineno - 1].strip()[:140]
+                        if 0 < kw_lineno <= len(lines)
+                        else snippet
+                    )
                     findings.append(
                         Finding(
                             rule_id="OCG-PY-003",
                             severity="high",
                             category="execution",
                             file=rel_path,
-                            line=lineno,
+                            line=kw_lineno,
                             title=f"`{func_name}(..., shell=True)` enables shell injection",
-                            evidence=snippet,
+                            evidence=kw_snippet,
                             remediation="Pass an argument list with shell=False.",
                             cwe="CWE-78",
                         )
@@ -335,6 +351,7 @@ def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -
 
 def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> list[Finding]:
     findings: list[Finding] = []
+    text = text.removeprefix("\ufeff")
     lines = _split_lf_lines(text)
     has_prt = False
     for idx, line in enumerate(lines, start=1):
@@ -424,6 +441,7 @@ def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> 
 
 def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
     findings: list[Finding] = []
+    text = text.removeprefix("\ufeff")
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
@@ -455,6 +473,7 @@ def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
 def scan_file(rel_path: str, text: str, allowed_lines: set[int] | None = None) -> list[Finding]:
     """Run all deterministic OpenCopilot Guard rules against a single file."""
     findings: list[Finding] = []
+    text = text.removeprefix("\ufeff")
     lines = _split_lf_lines(text)
 
     for idx, line in enumerate(lines, start=1):
@@ -702,14 +721,8 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
             rel = raw_path.decode("utf-8", errors="surrogateescape")
             if rel in added:
                 continue
-            cand = repo_root / rel
-            if cand.is_symlink():
-                continue
-            try:
-                resolved_cand = cand.resolve()
-            except OSError:
-                continue
-            if not resolved_cand.is_relative_to(resolved_root) or not resolved_cand.is_file():
+            resolved_cand = _resolve_contained_regular_file(resolved_root, repo_root / rel)
+            if resolved_cand is None:
                 continue
             if _is_text_file(resolved_cand):
                 masked_text_paths.append(rel)
@@ -760,6 +773,19 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
     return added
 
 
+def _resolve_contained_regular_file(resolved_root: Path, candidate: Path) -> Path | None:
+    """Resolve ``candidate`` as a regular file contained in ``resolved_root``, refusing symlinks."""
+    try:
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
+            return None
+        return resolved
+    except (OSError, RuntimeError):
+        return None
+
+
 def _resolve_git_toplevel(directory: Path) -> Path:
     proc = subprocess.run(
         ["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
@@ -793,13 +819,14 @@ def scan_repository(
     if diff_range:
         if repo_root.is_file():
             diff_root = _resolve_git_toplevel(repo_root.parent)
+            resolved_diff_root = diff_root.resolve()
             diff_map = _git_diff_added_lines(diff_root, diff_range)
             single_targets: list[tuple[Path, str, set[int] | None]] = []
             for rel, lines in diff_map.items():
                 if not lines:
                     continue
-                cand = (diff_root / rel).resolve()
-                if cand == repo_root and cand.is_file():
+                cand = _resolve_contained_regular_file(resolved_diff_root, diff_root / rel)
+                if cand is not None and cand == repo_root:
                     rel_out = (
                         f".github/workflows/{repo_root.name}"
                         if "/.github/workflows/" in repo_root.as_posix()
@@ -810,15 +837,14 @@ def scan_repository(
             targets = single_targets
         else:
             diff_root = _resolve_git_toplevel(repo_root)
+            resolved_diff_root = diff_root.resolve()
             diff_map = _git_diff_added_lines(diff_root, diff_range)
             dir_targets: list[tuple[Path, str, set[int] | None]] = []
             for rel, lines in diff_map.items():
                 if not lines:
                     continue
-                cand = (diff_root / rel).resolve()
-                if not cand.is_file():
-                    continue
-                if not cand.is_relative_to(repo_root):
+                cand = _resolve_contained_regular_file(resolved_diff_root, diff_root / rel)
+                if cand is None or not cand.is_relative_to(repo_root):
                     continue
                 dir_targets.append((cand, rel, lines))
             targets = dir_targets
@@ -832,19 +858,26 @@ def scan_repository(
         targets = [(repo_root, rel_single, None)]
     else:
         file_list: list[tuple[Path, str, set[int] | None]] = []
-        for dirpath, dirnames, filenames in os.walk(repo_root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
+            dp = Path(dirpath)
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in SKIP_DIRS and not (dp / d).is_symlink()
+            ]
             for fn in filenames:
-                fp = Path(dirpath) / fn
+                fp = dp / fn
+                resolved_fp = _resolve_contained_regular_file(repo_root, fp)
+                if resolved_fp is None:
+                    continue
                 rel = str(fp.relative_to(repo_root)).replace("\\", "/")
-                file_list.append((fp, rel, None))
+                file_list.append((resolved_fp, rel, None))
         targets = file_list
 
     for fp, rel, allowed in targets:
         if not _is_text_file(fp):
             continue
         try:
-            text = fp.read_bytes().decode("utf-8", errors="replace")
+            text = fp.read_bytes().decode("utf-8", errors="replace").removeprefix("\ufeff")
         except OSError:
             continue
         scanned_files += 1
