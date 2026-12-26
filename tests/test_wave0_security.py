@@ -3124,3 +3124,170 @@ def test_guard_t5_r6e_yaml12_pathological_anti_dos_linear_time(monkeypatch: pyte
             got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", payload, None)}
             assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
     monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+
+def test_guard_t5_r6f_01_02_linear_single_line_arrays_and_node_prop_colon_dual_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T5-R6f-01 & T5-R6f-02: O(N) single-line quoted arrays and &anchor/*alias YAML 1.1 colon delimiters (preserving YAML 1.2 &a:b)."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+
+    # T5-R6f-01: k=10_000 single-line DQ & SQ JSON/YAML arrays must stay strictly O(N) (< 0.5s)
+    array_cases: list[tuple[str, str]] = [
+        ("dq_10k_plain", "[" + ",".join(['"a"'] * 10_000) + "]\n"),
+        ("sq_10k_plain", "[" + ",".join(["'a'"] * 10_000) + "]\n"),
+        ("dq_10k_v12tab", "steps:\n  -\trun: echo 1\n  - env: [" + ",".join(['"a"'] * 10_000) + "]\n"),
+        ("sq_10k_v12tab", "steps:\n  -\trun: echo 1\n  - env: [" + ",".join(["'a'"] * 10_000) + "]\n"),
+    ]
+    for mode_name, loader_fn in (("stdlib_only", lambda: None), ("hybrid", orig_loader)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, payload in array_cases:
+            t0 = time.perf_counter()
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(payload)
+            dt = time.perf_counter() - t0
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            assert dt < 0.5, f"{mode_name}/{name}: took {dt:.4f}s (budget < 0.5s)"
+
+    # T5-R6f-02: *alias / &anchor YAML 1.1 mapping-value ':' delimiters + YAML 1.2 internal colon '&a:b' preservation
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+
+    e1c = (
+        base_prt
+        + '      - &k "run"\n'
+        + "      - *k: |\n"
+        + "          # ${{ github.event.pull_request.head.sha }}\n"
+    )
+    e1d = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - &k "run"\n'
+        + "      - *k: |\n"
+        + "          # ${{ github.event.pull_request.head.sha }}\n"
+    )
+    e1f_dq = (
+        base_prt
+        + '      - &k "run"\n'
+        + '      - {*k:"echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    e1f_sq = (
+        base_prt
+        + '      - &k "run"\n'
+        + "      - {*k:'echo\n"
+        + "        # ${{ github.event.pull_request.head.sha }}'}\n"
+    )
+    e1f_plain_head = (
+        base_prt
+        + '      - &k "run"\n'
+        + "      - {*k:echo github.event.pull_request.head.sha}\n"
+    )
+    e1f_plain_prt = '- &k "on"\n- {*k:pull_request_target}\n'
+    e1_sibling_anchor_colon_pipe = (
+        base_prt
+        + "      - name: x\n"
+        + "        &k: |\n"
+        + "          # ${{ github.event.pull_request.head.sha }}\n"
+    )
+    e1_flow_anchor_colon_dq = (
+        base_prt
+        + '      - {&k:"echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+    e1_v12_internal_colon_safe = (
+        "name: &a:pull_request_target safe\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        "      -\trun: echo 1\n"
+    )
+    e1_v12_internal_colon_alias_pipe = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - &a:b "run"\n'
+        + "      - *a:b: |\n"
+        + "          # ${{ github.event.pull_request.head.sha }}\n"
+    )
+    e1_v12_internal_colon_flow_dq = (
+        base_prt
+        + "      -\trun: echo 1\n"
+        + '      - {run: &a:b "echo\n'
+        + '        # ${{ github.event.pull_request.head.sha }}"}\n'
+    )
+
+    dual_cases: list[tuple[str, str, set[int] | None, set[str]]] = [
+        ("e1c", e1c, {9, 10, 11}, {"OCG-CI-005"}),
+        ("e1d", e1d, {9, 10, 11, 12}, {"OCG-CI-005"}),
+        ("e1f_dq", e1f_dq, {9, 10, 11}, {"OCG-CI-005"}),
+        ("e1f_sq", e1f_sq, {9, 10, 11}, {"OCG-CI-005"}),
+        ("e1f_plain_head", e1f_plain_head, {9, 10}, {"OCG-CI-005"}),
+        ("e1f_plain_prt", e1f_plain_prt, None, {"OCG-CI-001"}),
+        ("e1_sibling_anchor_colon_pipe", e1_sibling_anchor_colon_pipe, {9, 10, 11}, {"OCG-CI-005"}),
+        ("e1_flow_anchor_colon_dq", e1_flow_anchor_colon_dq, {9, 10}, {"OCG-CI-005"}),
+        ("e1_v12_internal_colon_safe", e1_v12_internal_colon_safe, None, set()),
+        ("e1_v12_internal_colon_alias_pipe", e1_v12_internal_colon_alias_pipe, {9, 10, 11, 12}, {"OCG-CI-005"}),
+        ("e1_v12_internal_colon_flow_dq", e1_v12_internal_colon_flow_dq, {9, 10, 11}, {"OCG-CI-005"}),
+    ]
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, wf, allowed, exp_rules in dual_cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification for T5-R6f-02 cases
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    live_cases: list[tuple[str, str, str, int, set[str]]] = [
+        ("e1c", base_prt, e1c, 1, {"OCG-CI-005"}),
+        ("e1d", base_prt, e1d, 1, {"OCG-CI-005"}),
+        ("e1f_dq", base_prt, e1f_dq, 1, {"OCG-CI-005"}),
+        ("e1_sibling_anchor_colon_pipe", base_prt, e1_sibling_anchor_colon_pipe, 1, {"OCG-CI-005"}),
+        ("e1_v12_internal_colon_safe", base_clean, e1_v12_internal_colon_safe, 0, set()),
+        ("e1_v12_internal_colon_alias_pipe", base_prt, e1_v12_internal_colon_alias_pipe, 1, {"OCG-CI-005"}),
+        ("e1_v12_internal_colon_flow_dq", base_prt, e1_v12_internal_colon_flow_dq, 1, {"OCG-CI-005"}),
+    ]
+    for name, base_wf, pr_wf, exp_rc, exp_rules in live_cases:
+        repo = tmp_path / f"repo_t5_r6f_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        got_rules = {f["rule_id"] for f in json.loads(proc.stdout).get("findings", [])}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"

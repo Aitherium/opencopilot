@@ -819,8 +819,15 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 line_key_col = col
             k = i + 1
             while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
+                if text[k] == ":" and (
+                    k + 1 == n
+                    or text[k + 1] in (" ", "\t")
+                    or text[k + 1] in _YAML_LINE_BREAKS
+                    or (flow_depth > 0 and (text[k + 1] in _YAML_FLOW_INDICATORS or text[k + 1] in ('"', "'")))
+                ):
+                    break
                 k += 1
-            prev_was_json_like = False
+            prev_was_json_like = flow_depth > 0
             i = k
             continue
 
@@ -829,10 +836,17 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 line_key_col = col
             k = i + 1
             while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
+                if text[k] == ":" and (
+                    flow_depth > 0
+                    or k + 1 == n
+                    or text[k + 1] in (" ", "\t")
+                    or text[k + 1] in _YAML_LINE_BREAKS
+                ):
+                    break
                 k += 1
             if flow_depth == 0:
                 pending_parent_indent = None
-            prev_was_json_like = False
+            prev_was_json_like = flow_depth > 0
             at_doc_start = False
             i = k
             continue
@@ -964,13 +978,13 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     if chunk:
                         append_ch(chunk)
                         extend_ln(chunk_lines)
-                orig_line_start = line_start
                 last_lb = close_pos
-                while last_lb > orig_line_start and text[last_lb - 1] not in _YAML_LINE_BREAKS:
+                while last_lb > i and text[last_lb - 1] not in _YAML_LINE_BREAKS:
                     last_lb -= 1
-                line_start = last_lb
-                if flow_depth == 0 and last_lb > orig_line_start:
-                    line_key_col = None
+                if last_lb > i:
+                    line_start = last_lb
+                    if flow_depth == 0:
+                        line_key_col = None
                 i = close_pos + 1
                 if flow_depth == 0:
                     pending_parent_indent = None
