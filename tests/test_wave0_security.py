@@ -5613,3 +5613,514 @@ def test_guard_t5_r6l_colon_free_dash_qmark_sibling_parity_dual_mode_live_git_an
         got_rules = {f["rule_id"] for f in findings}
         assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
         assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+
+def test_guard_t5_r6m_dual_sound_qmark_non_recursive_parity_poison_and_dos(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round 6m (Oscillation Guard #4): Dual-sound non-recursive Layer 2 parity, poison isolation, zero-FP, and O(N) DoS."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+
+    cases: list[tuple[str, str, str, set[int] | None, int, set[str], bool]] = [
+        # NEW_S1-NEW_S8: YAML 1.2 plain continuations across '?' + alias/tag/anchor/indicators
+        (
+            "NEW_S1_qmark_alias",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('x\n"
+            + "          ? *a\n"
+            + "          ', 'y') }} ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "NEW_S2_qmark_dash_alias",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('x\n"
+            + "          ? - *a\n"
+            + "          ', 'y') }} ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "NEW_S3_qmark_amp_alias",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('x\n"
+            + "          ? &b *a\n"
+            + "          ', 'y') }} ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "NEW_S4_qmark_tag_alias",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('x\n"
+            + "          ? !!str *a\n"
+            + "          ', 'y') }} ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "NEW_S5_qmark_pct",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('x\n"
+            + "          ? %YAML 1.2\n"
+            + "          ', 'y') }} ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            True,
+        ),
+        (
+            "NEW_S6_qmark_at",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('x\n"
+            + "          ? @foo\n"
+            + "          ', 'y') }} ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "NEW_S7_qmark_backtick",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('x\n"
+            + "          ? `foo\n"
+            + "          ', 'y') }} ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "NEW_S8_qmark_comma",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: echo ${{ contains('x\n"
+            + "          ? ,foo\n"
+            + "          ', 'y') }} ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        # NEW_V1-NEW_V8: deep YAML 1.1 nested '?'/'-', between-indent, tab-col, col-0, nested &a:?&b:?
+        (
+            "NEW_V1_nest_dash_dash",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? - - "pull_\\x72equest_target"\n    - ok\n  : 1\n',
+            {3, 4, 5, 6, 7},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "NEW_V2_nest_q_q",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? ? "pull_\\x72equest_target"\n    : 1\n  : 2\n',
+            {3, 4, 5, 6, 7},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "NEW_V3_nest_dash_q",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? - ? "pull_\\x72equest_target"\n      : 1\n  : 2\n',
+            {3, 4, 5, 6, 7},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "NEW_V4_deep4_colon",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? - ? - "pull_\\x72equest_target"\n        - safe\n      : 1\n  : 2\n',
+            {3, 4, 5, 6, 7, 8},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "NEW_V5_deep4_nocolon",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? - ? - "pull_\\x72equest_target"\n',
+            {3, 4, 5},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "NEW_V6_dq_between",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n      ? "pull_\\x72equest_\\\n     target"\n      : 1\n',
+            {5, 6, 7, 8, 9},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "NEW_V7_flow_between",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n      ? [\n     "pull_\\x72equest_target"\n     ]\n      : 1\n',
+            {5, 6, 7, 8, 9, 10},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "NEW_V8_dq_tab_col",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n      ? "pull_\\x72equest_\\\n\ttarget"\n      : 1\n',
+            {5, 6, 7, 8, 9},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "DQ_col0_nocolon",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n      ? "pull_\\x72equest_\\\ntarget"\n',
+            {5, 6, 7, 8},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "FLOW_col0_glued",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n      ? [\n"pull_\\x72equest_target"]\n',
+            {5, 6, 7, 8},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "FLOW_col0_map_glued",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n      ? {\n"pull_\\x72equest_target": 1}\n',
+            {5, 6, 7, 8},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "D2_nested_amp_nl",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ?\n    &b: world\n    ? "pull_\\x72equest_target"\n    : 1\n  : 2\n',
+            {3, 4, 5, 6, 7, 8, 9},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "D3_nested_amp_inline",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? &b: world\n    ? "pull_\\x72equest_target"\n    : 1\n  : 2\n',
+            {3, 4, 5, 6, 7, 8},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "W_col0_cmt_inside_v11",
+            base_clean,
+            'name: CI\non: push\njobs:\n  b:\n    run:\n      &a: hello\n      ? foo\n# col-0 comment\n      : "pull_\\x72equest_target"\n',
+            {5, 6, 7, 8, 9},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "W_pipe_expl_indent_2",
+            base_clean,
+            "name: CI\non: push\nrun:\n  &a: hello\n  ? |2\n    # pull_request_target\n  : 1\n",
+            {3, 4, 5, 6, 7},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        # Cross-job poison & state-leak isolation (LEAK1-LEAK9 + UNCLOSED_FLOW_POISON + STRAY_RBRACKET_POISON)
+        (
+            "UNCLOSED_FLOW_POISON_flow_plain_elem",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? [\n  b:\n    run:\n      &b: world\n      ? [a, "pull_\\x72equest_target"]\n      : 1\n',
+            {8, 9, 10, 11, 12},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "UNCLOSED_FLOW_POISON_pipe_hash",
+            base_clean,
+            "name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? [\n  b:\n    run:\n      &b: world\n      ? |\n        # pull_request_target\n      : 1\n",
+            {8, 9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "UNCLOSED_FLOW_POISON_foo_deeper_job",
+            base_clean,
+            "name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? [foo\n  b:\n      run:\n        &b: world\n        ? |\n          # pull_request_target\n        : 1\n",
+            {8, 9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "STRAY_RBRACKET_POISON_1",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? [\n  b:\n    run: ]\n  c:\n    run:\n      &c: world\n      ? [a, "pull_\\x72equest_target"]\n      : 1\n',
+            {10, 11, 12, 13, 14},
+            1,
+            {"OCG-CI-001"},
+            True,
+        ),
+        (
+            "STRAY_RBRACKET_POISON_2",
+            base_clean,
+            "name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? [\n  b:\n    run:\n      &b: mid\n      ? ]\n      : 1\n  c:\n    run:\n      &c: world\n      ? |\n        # pull_request_target\n      : 1\n",
+            {13, 14, 15, 16, 17, 18},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "LEAK1_unclosed_br_then_v12",
+            base_prt,
+            base_prt
+            + "      - run:\n"
+            + "          &a: hello\n"
+            + "          ? [\n"
+            + "      - run:\n"
+            + "          &b: echo ${{ github.event.pull_request.head.sha }}\n",
+            {9, 10, 11, 12, 13},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        (
+            "LEAK2_unclosed_dq_then_v11",
+            base_clean,
+            'name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? "unclosed\n  b:\n    run:\n      &b: world\n      ? "pull_\\x72equest_target"\n      : 1\n',
+            {8, 9, 10, 11, 12},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "LEAK3_amp_kw_fp",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? &pull_request_target "safe"\n  : 1\n',
+            None,
+            0,
+            set(),
+            True,
+        ),
+        (
+            "LEAK4_star_kw_fp",
+            base_clean,
+            "name: CI\non: push\nrun:\n  &a: hello\n  ? *pull_request_target\n  : 1\n",
+            None,
+            0,
+            set(),
+            True,
+        ),
+        (
+            "LEAK5_tag_kw_fp",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? !pull_request_target "safe"\n  : 1\n',
+            None,
+            0,
+            set(),
+            False,
+        ),
+        (
+            "LEAK6_nested_amp_after_colon",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? foo\n  :\n    &b: world\n    ? "pull_\\x72equest_target"\n    : 1\n',
+            {3, 4, 5, 6, 7, 8, 9},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "LEAK7_trailing_cmt_fp",
+            base_clean,
+            "name: CI\non: push\nrun:\n  &a: hello\n  ? foo # pull_request_target\n  : 1 # pull_request_target\n",
+            None,
+            0,
+            set(),
+            False,
+        ),
+        (
+            "LEAK8_crlf_v11",
+            base_clean.replace("\n", "\r\n"),
+            'name: CI\r\non: push\r\nrun:\r\n  &a: hello\r\n  ? "pull_\\x72equest_target"\r\n  : 1\r\n',
+            {3, 4, 5, 6},
+            1,
+            {"OCG-CI-001"},
+            False,
+        ),
+        (
+            "LEAK9_crlf_v12",
+            base_prt.replace("\n", "\r\n"),
+            (
+                base_prt
+                + "      - run:\n"
+                + "          &a: echo ${{ contains('x\n"
+                + "          ? *a\n"
+                + "          ', 'y') }} ${{ github.event.pull_request.head.sha }}\n"
+            ).replace("\n", "\r\n"),
+            {9, 10, 11, 12},
+            1,
+            {"OCG-CI-005"},
+            False,
+        ),
+        # Zero-FP controls
+        (
+            "W4_benign_unclosed_q_cmt",
+            base_clean,
+            'name: CI\non: push\nrun:\n  &a: hello\n  ? "unclosed # pull_request_target\n',
+            None,
+            0,
+            set(),
+            True,
+        ),
+        (
+            "STRAY_FLOW_CMT_FP",
+            base_clean,
+            "name: CI\non: push\njobs:\n  a:\n    run:\n      &a: hello\n      ? [\n  b:\n    run: foo # pull_request_target\n",
+            None,
+            0,
+            set(),
+            True,
+        ),
+        (
+            "3b_fp_qmark",
+            base_clean,
+            "name: CI\non: push\njobs:\n  b:\n    steps:\n      - name: hello\n          ? |\n            # pull_request_target\n",
+            None,
+            0,
+            set(),
+            False,
+        ),
+        (
+            "FP_pipe_same_col_cmt",
+            base_clean,
+            "name: CI\non: push\nrun:\n  &a: hello\n  ? |\n  # pull_request_target\n",
+            None,
+            0,
+            set(),
+            False,
+        ),
+    ]
+
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, _base_wf, wf, allowed, _exp_rc, exp_rules, _run_live in cases:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            found = guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)
+            got = {f.rule_id for f in found}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+            if exp_rules == {"OCG-CI-001"}:
+                assert len(found) == 1, f"{mode_name}/{name}: expected 1 deduplicated finding, got {len(found)}"
+
+        # Strictly O(N) anti-DoS probes on dual-sound non-recursive Layer 2 (< 0.25s direct)
+        for dos_name, dos_payload in (
+            ("qmark_a_4k", "run:\n  &a: x\n" + "  ? a\n" * 4_000),
+            ("qmark_star_4k", "run:\n  &a: x\n" + "  ? *a\n" * 4_000),
+            ("qmark_nest_dash_4k", "run:\n  &a: x\n  ? " + "- " * 4_000 + "a\n"),
+            ("qmark_nested_amp_4k", "run:\n" + "  &a: x\n  ? y\n" * 4_000),
+            (
+                "disjoint_unclosed_dq_2k",
+                "".join(f'a{k}:\n  &a: x\n  ? "unclosed\n' for k in range(2_000)),
+            ),
+            (
+                "nested_bracket_poison_2k",
+                "".join(f"a{k}:\n  &a: x\n  ? [\n" for k in range(2_000)) + "z:\n" + "  ]\n" * 2_000,
+            ),
+        ):
+            t0 = time.perf_counter()
+            dn, dl = guard_mod._normalize_yaml_workflow(dos_payload)
+            dt = time.perf_counter() - t0
+            assert len(dn) == len(dl), f"{mode_name}/{dos_name}: len mismatch"
+            assert dt < 0.25, f"{mode_name}/{dos_name}: took {dt:.4f}s (budget < 0.25s)"
+
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD verification across representative Round 6m cases
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    for name, base_wf, pr_wf, _allowed, exp_rc, exp_rules, run_live in cases:
+        if not run_live:
+            continue
+        repo = tmp_path / f"repo_t5_r6m_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings = json.loads(proc.stdout).get("findings", [])
+        got_rules = {f["rule_id"] for f in findings}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"

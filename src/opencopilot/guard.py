@@ -756,397 +756,37 @@ def _is_yaml11_mapping_sibling_line(text: str, ws: int, line_end: int) -> bool:
     return _line_has_uncommented_block_colon(text, p, line_end)
 
 
-def _scan_yaml11_flow_collection_end(text: str, start: int, n: int) -> tuple[int | None, int]:
-    """Locate the matching closing ``]``/``}`` of a balanced YAML flow collection at ``start``.
-
-    Validates token-boundary quoted scalars inside the collection using ``flow_depth=1``,
-    enforces matching ``[...]``/``{...}`` delimiters, skips ``#`` comments to EOL, stops at
-    column-0 ``---``/``...`` doc markers, and returns ``(close_pos_or_None, reached_pos)``
-    in a single ``O(reached_pos - start)`` pass.
-    """
-    eol_search = _YAML_EOL_RE.search
-    stack: list[str] = []
-    q = start
-    at_col0 = False
-    while q < n:
-        c = text[q]
-        if at_col0 and (c == "-" or c == ".") and _is_doc_marker_at(text, q, n):
-            return None, q
-        at_col0 = False
-        if c == "\n":
-            q += 1
-            at_col0 = True
-            continue
-        if c in _YAML_LINE_BREAKS:
-            q, _ = _advance_yaml_linebreak(text, q, 1)
-            at_col0 = True
-            continue
-        if (c == '"' or c == "'") and q > start and (
-            text[q - 1] in ("[", "{", ",", ":", "?", " ", "\t") or text[q - 1] in _YAML_LINE_BREAKS
-        ):
-            close_q, scanned_to = _scan_quoted_scalar_end(text, q, n, 1)
-            if close_q is None:
-                return None, scanned_to
-            q = close_q + 1
-            continue
-        if c == "#" and q > start and (text[q - 1] in (" ", "\t") or text[q - 1] in _YAML_LINE_BREAKS):
-            m = eol_search(text, q + 1)
-            q = n if m is None else m.start()
-            continue
-        if c == "[":
-            stack.append("]")
-        elif c == "{":
-            stack.append("}")
-        elif c == "]" or c == "}":
-            if not stack or stack[-1] != c:
-                return None, q + 1
-            stack.pop()
-            if not stack:
-                return q, q + 1
-        q += 1
-    return None, n
-
-
-def _is_yaml11_qmark_sibling_block(
+def _normalize_yaml_workflow_stdlib_core(
     text: str,
-    ws: int,
-    line_start: int,
-    line_end: int,
-    n: int,
-    col_indent: int,
-    parent_indent: int,
-    no_close_until: dict[str, int],
-    qmark_non_v11_until: int,
-) -> tuple[bool, int]:
-    """Return ``(is_valid_yaml11_qmark_sibling, updated_qmark_non_v11_until)``.
+    *,
+    start_pos: int = 0,
+    start_lf_line: int = 1,
+    stop_at_dedent: int | None = None,
+    no_close_until: dict[str, int] | None = None,
+    amp_non_quote_until: int = -1,
+    blk_amp_non_block_until: int = -1,
+    flow_until: int = -1,
+) -> tuple[str, list[int], int, int, bool, int, int, int]:
+    """Core O(N) YAML 1.2 / pure-YAML-1.1 lexical scanner used by Layer 2.
 
-    Strictly ``O(N)`` amortized across the document:
-    - Any un-commented ``:`` + ws/EOL outside quotes/flow/block scalars terminates
-      immediately with ``True`` (illegal in YAML 1.2 plain scalars, guaranteeing
-      disjoint ``True`` scan regions across nested ``&anchor:`` constructs).
-    - Any proven YAML 1.1 syntax failure advances the monotonic watermark
-      ``qmark_non_v11_until`` so no character before the failure is ever re-scanned.
+    When ``stop_at_dedent is None`` (outer pass), scans the full document in
+    YAML 1.2 mode and spawns non-recursive (depth <= 1) pure-YAML-1.1 inner
+    passes on ambiguous ``&anchor:`` + ``?`` block-plain lines using dual
+    monotonic watermarks (<= 3N worst-case time).
     """
-    if ws < qmark_non_v11_until:
-        return False, qmark_non_v11_until
-
-    eol_search = _YAML_EOL_RE.search
-
-    def _next_non_blank_line(pos: int) -> tuple[int, int, int, bool, int] | None:
-        cur = pos
-        while cur < n:
-            if text[cur] == "\n":
-                cur += 1
-            else:
-                cur, _ = _advance_yaml_linebreak(text, cur, 1)
-            ls = cur
-            sp = cur
-            while sp < n and text[sp] == " ":
-                sp += 1
-            sp_ind = sp - ls
-            w = sp
-            while w < n and text[w] in (" ", "\t"):
-                w += 1
-            h_tab = w > sp
-            if w >= n:
-                return None
-            c = text[w]
-            if c == "\n" or c in _YAML_LINE_BREAKS:
-                cur = w
-                continue
-            if c == "#":
-                m_c = eol_search(text, w + 1)
-                cur = n if m_c is None else m_c.start()
-                continue
-            if sp_ind == 0 and not h_tab and (c == "-" or c == ".") and _is_doc_marker_at(text, w, n):
-                return None
-            m_e = eol_search(text, w)
-            le = n if m_e is None else m_e.start()
-            return ls, w, sp_ind, h_tab, le
-        return None
-
-    cur_ws = ws
-    cur_ls = line_start
-    cur_le = line_end
-
-    while True:
-        node_base_indent = col_indent
-        in_seq = False
-        seq_indent = -1
-        p = cur_ws + 1
-        ls = cur_ls
-        le = cur_le
-
-        while True:
-            while p < le and text[p] in (" ", "\t"):
-                p += 1
-            while p < le and text[p] in ("&", "!"):
-                if text[p] == "&":
-                    p += 1
-                    while p < le and text[p] not in (" ", "\t"):
-                        if text[p] == ":" and (p + 1 == le or text[p + 1] in (" ", "\t")):
-                            return True, qmark_non_v11_until
-                        p += 1
-                else:
-                    if p + 1 < le and text[p + 1] == "<":
-                        p += 2
-                        while p < le and text[p] != ">":
-                            p += 1
-                        if p < le and text[p] == ">":
-                            p += 1
-                    else:
-                        p += 1
-                        while p < le and text[p] not in (" ", "\t"):
-                            p += 1
-                while p < le and text[p] in (" ", "\t"):
-                    p += 1
-
-            # Nested inline '-' or '?' indicator (e.g. '? - "k"' or '? ? "k"')
-            if p < le and text[p] in ("-", "?") and (p + 1 == le or text[p + 1] in (" ", "\t")):
-                ind_col = p - ls
-                if text[p] == "-" and not in_seq:
-                    in_seq = True
-                    seq_indent = ind_col
-                node_base_indent = max(node_base_indent, ind_col)
-                p += 1
-                continue
-
-            # Empty rest-of-line after '?' / '-' / property: key node continues on next line
-            if p >= le or text[p] == "#":
-                nxt = _next_non_blank_line(le)
-                if nxt is None:
-                    return True, qmark_non_v11_until
-                nxt_ls, nxt_ws, nxt_sp, nxt_tab, nxt_le = nxt
-                if nxt_tab:
-                    if nxt_sp < parent_indent:
-                        return True, qmark_non_v11_until
-                    return False, max(qmark_non_v11_until, nxt_le)
-                if nxt_sp <= parent_indent:
-                    return True, qmark_non_v11_until
-                if nxt_sp < col_indent:
-                    return False, max(qmark_non_v11_until, nxt_le)
-                if nxt_sp == col_indent:
-                    if _is_yaml11_mapping_sibling_line(text, nxt_ws, nxt_le):
-                        return True, qmark_non_v11_until
-                    if text[nxt_ws] == "?" and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t")):
-                        cur_ws, cur_ls, cur_le = nxt_ws, nxt_ls, nxt_le
-                        break
-                    if (
-                        text[nxt_ws] == "-"
-                        and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t"))
-                        and (not in_seq or seq_indent == col_indent)
-                        and node_base_indent == col_indent
-                    ):
-                        in_seq = True
-                        seq_indent = col_indent
-                        ls, le, p = nxt_ls, nxt_le, nxt_ws + 1
-                        continue
-                    return False, max(qmark_non_v11_until, nxt_le)
-                # nxt_sp > col_indent
-                if nxt_sp <= node_base_indent:
-                    if (
-                        in_seq
-                        and nxt_sp == seq_indent
-                        and text[nxt_ws] == "-"
-                        and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t"))
-                    ):
-                        node_base_indent = seq_indent
-                        ls, le, p = nxt_ls, nxt_le, nxt_ws + 1
-                        continue
-                    return False, max(qmark_non_v11_until, nxt_le)
-                ls, le, p = nxt_ls, nxt_le, nxt_ws
-                continue
-
-            # Actual node starts at p < le
-            tok_ch = text[p]
-            pending_nxt: tuple[int, int, int, bool, int] | None = None
-            scan_pos = le
-            allow_more_indent_cont = False
-
-            if tok_ch == '"' or tok_ch == "'":
-                close_pos: int | None = None
-                if p >= no_close_until[tok_ch]:
-                    close_pos, scanned_to = _scan_quoted_scalar_end(text, p, n, 0)
-                    if close_pos is None and scanned_to > no_close_until[tok_ch]:
-                        no_close_until[tok_ch] = scanned_to
-                if close_pos is None:
-                    return False, max(qmark_non_v11_until, le)
-                m_after = eol_search(text, close_pos + 1)
-                after_le = n if m_after is None else m_after.start()
-                after = close_pos + 1
-                while after < after_le and text[after] in (" ", "\t"):
-                    after += 1
-                if after < after_le:
-                    if text[after] == ":" and (after + 1 == after_le or text[after + 1] in (" ", "\t")):
-                        return True, qmark_non_v11_until
-                    if text[after] != "#":
-                        return False, max(qmark_non_v11_until, after_le)
-                scan_pos = after_le
-            elif tok_ch == "[" or tok_ch == "{":
-                close_pos, reached = _scan_yaml11_flow_collection_end(text, p, n)
-                if close_pos is None:
-                    return False, max(qmark_non_v11_until, reached)
-                m_after = eol_search(text, close_pos + 1)
-                after_le = n if m_after is None else m_after.start()
-                after = close_pos + 1
-                while after < after_le and text[after] in (" ", "\t"):
-                    after += 1
-                if after < after_le:
-                    if text[after] == ":" and (after + 1 == after_le or text[after + 1] in (" ", "\t")):
-                        return True, qmark_non_v11_until
-                    if text[after] != "#":
-                        return False, max(qmark_non_v11_until, after_le)
-                scan_pos = after_le
-            elif tok_ch == "|" or tok_ch == ">":
-                hdr = _parse_yaml_block_header(text, p)
-                if hdr is not None:
-                    explicit_indent, _emit_end, hdr_le = hdr
-                    blk_base = node_base_indent
-                    blk_content: int | None = blk_base + explicit_indent if explicit_indent is not None else None
-                    cur = hdr_le
-                    while cur < n:
-                        if text[cur] == "\n":
-                            cur += 1
-                        else:
-                            cur, _ = _advance_yaml_linebreak(text, cur, 1)
-                        b_ls = cur
-                        b_sp = cur
-                        while b_sp < n and text[b_sp] == " ":
-                            b_sp += 1
-                        b_ind = b_sp - b_ls
-                        m_b = eol_search(text, b_sp)
-                        b_le = n if m_b is None else m_b.start()
-                        if b_sp == b_le:
-                            cur = b_le
-                            continue
-                        if b_ind == 0 and (text[b_sp] == "-" or text[b_sp] == ".") and _is_doc_marker_at(text, b_sp, n):
-                            return True, qmark_non_v11_until
-                        if blk_content is None:
-                            if b_ind <= blk_base:
-                                b_w = b_sp
-                                while b_w < b_le and text[b_w] in (" ", "\t"):
-                                    b_w += 1
-                                if b_w < b_le and text[b_w] == "#":
-                                    scan_pos = b_le
-                                else:
-                                    pending_nxt = (b_ls, b_w, b_ind, b_w > b_sp, b_le)
-                                break
-                            blk_content = b_ind
-                        elif b_ind < blk_content:
-                            b_w = b_sp
-                            while b_w < b_le and text[b_w] in (" ", "\t"):
-                                b_w += 1
-                            if b_w < b_le and text[b_w] == "#":
-                                scan_pos = b_le
-                            else:
-                                pending_nxt = (b_ls, b_w, b_ind, b_w > b_sp, b_le)
-                            break
-                        cur = b_le
-                    else:
-                        return True, qmark_non_v11_until
-                else:
-                    if _line_has_uncommented_block_colon(text, p, le):
-                        return True, qmark_non_v11_until
-                    scan_pos = le
-                    allow_more_indent_cont = True
-            else:
-                if _line_has_uncommented_block_colon(text, p, le):
-                    return True, qmark_non_v11_until
-                scan_pos = le
-                allow_more_indent_cont = True
-
-            # Step C: inspect lines after this key node until dedent / sibling / next '?' / error
-            advanced_to_next_qmark = False
-            continued_seq_item = False
-            while True:
-                if pending_nxt is not None:
-                    nxt = pending_nxt
-                    pending_nxt = None
-                else:
-                    nxt = _next_non_blank_line(scan_pos)
-                if nxt is None:
-                    return True, qmark_non_v11_until
-                nxt_ls, nxt_ws, nxt_sp, nxt_tab, nxt_le = nxt
-                if nxt_tab:
-                    if nxt_sp < parent_indent:
-                        return True, qmark_non_v11_until
-                    return False, max(qmark_non_v11_until, nxt_le)
-                if nxt_sp <= parent_indent:
-                    return True, qmark_non_v11_until
-                if nxt_sp < col_indent:
-                    return False, max(qmark_non_v11_until, nxt_le)
-                if nxt_sp > col_indent:
-                    if nxt_sp == node_base_indent and _is_yaml11_mapping_sibling_line(text, nxt_ws, nxt_le):
-                        return True, qmark_non_v11_until
-                    if (
-                        in_seq
-                        and nxt_sp == seq_indent
-                        and text[nxt_ws] == "-"
-                        and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t"))
-                    ):
-                        node_base_indent = seq_indent
-                        ls, le, p = nxt_ls, nxt_le, nxt_ws + 1
-                        continued_seq_item = True
-                        break
-                    if allow_more_indent_cont and nxt_sp > node_base_indent:
-                        if _line_has_uncommented_block_colon(text, nxt_ws, nxt_le):
-                            return True, qmark_non_v11_until
-                        scan_pos = nxt_le
-                        continue
-                    return False, max(qmark_non_v11_until, nxt_le)
-                # nxt_sp == col_indent
-                if (
-                    in_seq
-                    and seq_indent == col_indent
-                    and text[nxt_ws] == "-"
-                    and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t"))
-                ):
-                    node_base_indent = seq_indent
-                    ls, le, p = nxt_ls, nxt_le, nxt_ws + 1
-                    continued_seq_item = True
-                    break
-                if _is_yaml11_mapping_sibling_line(text, nxt_ws, nxt_le):
-                    return True, qmark_non_v11_until
-                if text[nxt_ws] == "?" and (nxt_ws + 1 == nxt_le or text[nxt_ws + 1] in (" ", "\t")):
-                    cur_ws, cur_ls, cur_le = nxt_ws, nxt_ls, nxt_le
-                    advanced_to_next_qmark = True
-                    break
-                return False, max(qmark_non_v11_until, nxt_le)
-
-            if continued_seq_item:
-                continue
-            if advanced_to_next_qmark:
-                break
-            return True, qmark_non_v11_until
-
-
-def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
-    """Spec-faithful, strictly O(N), zero-dependency YAML 1.2 lexical scanner.
-
-    Implements the 6 mutually exclusive YAML 1.2 lexical modes:
-    - EXPECT_TOKEN (indicators, properties &anchor/*alias/!tag, directives, comments)
-    - DOUBLE_QUOTED ("...", O(N)-memoized closer validation, full YAML 1.2 escapes)
-    - SINGLE_QUOTED ('...', O(N)-memoized closer validation, '' unescaping)
-    - BLOCK_SCALAR (| / >, only when flow_depth == 0 in EXPECT_TOKEN, literal body)
-    - BLOCK_PLAIN (flow_depth == 0 plain scalar with exact YAML 1.2 parent-indent continuation)
-    - FLOW_PLAIN (flow_depth > 0 plain scalar terminated only by flow indicators/:/#/doc-markers)
-
-    Emits decoded scalar tokens separated by ``"\\n\\x01\\n"`` with exact 1-based
-    git LF line tracking (identical contract to Layer 1 CSafeLoader).
-    """
-    text = text.removeprefix("\ufeff")
     n = len(text)
     out_chars: list[str] = []
     out_lines: list[int] = []
     append_ch = out_chars.append
     extend_ln = out_lines.extend
 
-    i = 0
-    lf_line = 1
-    line_start = 0
+    i = start_pos
+    lf_line = start_lf_line
+    line_start = start_pos
     line_sp_indent = 0
     line_has_tab = False
     at_line_indent = True
+    fresh_line = False
 
     flow_depth = 0
     flow_in_value: list[bool] = []
@@ -1156,11 +796,18 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
     line_key_col: int | None = None
     block_val_on_line = False
     prev_was_json_like = False
-    at_doc_start = True
-    no_close_until: dict[str, int] = {'"': -1, "'": -1}
-    amp_non_quote_until = -1
-    blk_amp_non_block_until = -1
-    qmark_non_v11_until = -1
+    at_doc_start = stop_at_dedent is None
+    if no_close_until is None:
+        no_close_until = {'"': -1, "'": -1}
+    qmark_dual_until = -1
+    inner_no_close_until: dict[str, int] = {'"': -1, "'": -1}
+    inner_amp_non_quote_until = -1
+    inner_blk_amp_non_block_until = -1
+    inner_flow_until = -1
+    block_stop_pos: int | None = None
+    block_stop_lf = start_lf_line
+    saw_comment_block = False
+    invalid_v12 = False
 
     eol_search = _YAML_EOL_RE.search
     flow_plain_search = _YAML_FLOW_PLAIN_STOP_RE.search
@@ -1179,6 +826,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             line_has_tab = ws > sp
             i = ws
             at_line_indent = False
+            fresh_line = True
             if i >= n:
                 break
 
@@ -1212,6 +860,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
         # Comment in EXPECT_TOKEN
         if ch == "#":
+            if stop_at_dedent is not None and flow_depth == 0 and block_stop_pos is None:
+                saw_comment_block = True
             m = eol_search(text, i + 1)
             i = n if m is None else m.start()
             continue
@@ -1220,6 +870,13 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
         # Document markers (--- / ...) at column 0
         if col == 0 and (ch == "-" or ch == ".") and _is_doc_marker_at(text, i, n):
+            if stop_at_dedent is not None:
+                if flow_depth > 0:
+                    flow_until = max(flow_until, line_start)
+                if block_stop_pos is None:
+                    block_stop_pos = line_start
+                    block_stop_lf = lf_line
+                break
             i += 3
             flow_depth = 0
             flow_in_value.clear()
@@ -1237,6 +894,20 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             m = eol_search(text, i + 1)
             i = n if m is None else m.start()
             continue
+
+        if fresh_line:
+            fresh_line = False
+            if stop_at_dedent is not None and (
+                line_sp_indent < stop_at_dedent
+                or (line_sp_indent == stop_at_dedent and not line_has_tab)
+            ):
+                if block_stop_pos is None:
+                    block_stop_pos = line_start
+                    block_stop_lf = lf_line
+                if flow_depth == 0:
+                    break
+        if stop_at_dedent is not None and saw_comment_block and flow_depth == 0 and block_stop_pos is None:
+            invalid_v12 = True
 
         # In block context at the start of a new line, dedenting to/past pending_parent_indent
         # closes the pending block container (except block scalar '|' / '>' at col == parent,
@@ -1266,6 +937,9 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
         # Flow collection openers
         if ch == "[" or ch == "{":
+            if stop_at_dedent is not None and flow_depth == 0 and i < flow_until:
+                i += 1
+                continue
             if flow_depth == 0 and line_key_col is None:
                 line_key_col = col
             flow_depth += 1
@@ -1290,6 +964,10 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 pending_amp_colon_parent = None
                 amp_colon_parent_indent = None
                 block_val_on_line = False
+                if stop_at_dedent is not None:
+                    flow_until = max(flow_until, i + 1)
+                    if block_stop_pos is not None:
+                        break
             i += 1
             continue
 
@@ -1345,6 +1023,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             or (flow_depth > 0 and text[i + 1] in _YAML_FLOW_INDICATORS)
         ):
             if flow_depth == 0:
+                if stop_at_dedent is not None and block_stop_pos is None:
+                    invalid_v12 = True
                 pending_parent_indent = line_key_col if line_key_col is not None else col
                 amp_colon_parent_indent = pending_amp_colon_parent
                 pending_amp_colon_parent = None
@@ -1374,6 +1054,8 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                             or text[k + 1] in (" ", "\t")
                             or text[k + 1] in _YAML_LINE_BREAKS
                         ):
+                            if stop_at_dedent is not None:
+                                break
                             if pending_parent_indent is not None and k >= blk_amp_non_block_until:
                                 b_pos = k + 1
                                 b_line_start = line_start
@@ -1748,9 +1430,14 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 line_start = i
                 continued = False
                 while i < n:
-                    sp = i
+                    sp_only = i
+                    while sp_only < n and text[sp_only] == " ":
+                        sp_only += 1
+                    sp_ind = sp_only - line_start
+                    sp = sp_only
                     while sp < n and text[sp] in (" ", "\t"):
                         sp += 1
+                    h_tab = sp > sp_only
                     if sp >= n:
                         i = n
                         break
@@ -1767,6 +1454,13 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     if nxt_ch == "#":
                         i = sp
                         break
+                    if (
+                        stop_at_dedent is not None
+                        and block_stop_pos is None
+                        and (sp_ind < stop_at_dedent or (sp_ind == stop_at_dedent and not h_tab))
+                    ):
+                        block_stop_pos = line_start
+                        block_stop_lf = lf_line
                     if sp == line_start and (nxt_ch == "-" or nxt_ch == ".") and _is_doc_marker_at(text, sp, n):
                         i = sp
                         break
@@ -1808,6 +1502,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             append_ch(_YAML_TOKEN_SEP)
             extend_ln([lf_line, lf_line, lf_line])
         terminated_by_colon = False
+        deferred_v11_chunks: list[tuple[str, list[int]]] = []
         while i < n:
             seg_start = i
             stopped_inline = False
@@ -1887,7 +1582,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                     i = ws
                     continued = True
                     break
-                if amp_colon_parent_indent is not None and (
+                if stop_at_dedent is None and amp_colon_parent_indent is not None and (
                     sp_indent > amp_colon_parent_indent
                     or (amp_colon_parent_indent >= 0 and sp_indent == amp_colon_parent_indent and has_tab)
                 ):
@@ -1900,17 +1595,35 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                             and nxt_ch == "?"
                             and (ws + 1 == line_end or text[ws + 1] in (" ", "\t"))
                         ):
-                            is_v11_sibling, qmark_non_v11_until = _is_yaml11_qmark_sibling_block(
-                                text,
-                                ws,
-                                line_start,
-                                line_end,
-                                n,
-                                plain_parent_indent,
-                                amp_colon_parent_indent,
-                                no_close_until,
-                                qmark_non_v11_until,
-                            )
+                            if ws >= qmark_dual_until:
+                                (
+                                    v11_norm,
+                                    v11_lines,
+                                    v11_end,
+                                    v11_end_lf,
+                                    v11_invalid_v12,
+                                    inner_amp_non_quote_until,
+                                    inner_blk_amp_non_block_until,
+                                    inner_flow_until,
+                                ) = _normalize_yaml_workflow_stdlib_core(
+                                    text,
+                                    start_pos=line_start,
+                                    start_lf_line=lf_line,
+                                    stop_at_dedent=amp_colon_parent_indent,
+                                    no_close_until=inner_no_close_until,
+                                    amp_non_quote_until=inner_amp_non_quote_until,
+                                    blk_amp_non_block_until=inner_blk_amp_non_block_until,
+                                    flow_until=inner_flow_until,
+                                )
+                                qmark_dual_until = max(qmark_dual_until, v11_end)
+                                if v11_norm:
+                                    deferred_v11_chunks.append((v11_norm, v11_lines))
+                                if v11_invalid_v12:
+                                    i = v11_end
+                                    lf_line = v11_end_lf
+                                    line_start = v11_end
+                                    at_line_indent = True
+                                    break
                         else:
                             is_v11_sibling = _is_yaml11_mapping_sibling_line(text, ws, line_end)
                     if not is_v11_sibling:
@@ -1926,6 +1639,15 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if not continued:
                 break
 
+        if deferred_v11_chunks:
+            for v11_norm, v11_lines in deferred_v11_chunks:
+                if out_chars:
+                    sep_ln = v11_lines[0]
+                    append_ch(_YAML_TOKEN_SEP)
+                    extend_ln([sep_ln, sep_ln, sep_ln])
+                append_ch(v11_norm)
+                extend_ln(v11_lines)
+
         block_val_on_line = False
         prev_was_json_like = False
         at_doc_start = False
@@ -1934,7 +1656,39 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             pending_parent_indent = None
             line_key_col = None
 
-    return "".join(out_chars), out_lines
+    if stop_at_dedent is not None and flow_depth > 0:
+        flow_until = max(flow_until, n)
+    ret_end = n if block_stop_pos is None else block_stop_pos
+    ret_lf = lf_line if block_stop_pos is None else block_stop_lf
+    return (
+        "".join(out_chars),
+        out_lines,
+        ret_end,
+        ret_lf,
+        invalid_v12,
+        amp_non_quote_until,
+        blk_amp_non_block_until,
+        flow_until,
+    )
+
+
+def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
+    """Spec-faithful, strictly O(N), zero-dependency YAML 1.2 lexical scanner.
+
+    Implements the 6 mutually exclusive YAML 1.2 lexical modes:
+    - EXPECT_TOKEN (indicators, properties &anchor/*alias/!tag, directives, comments)
+    - DOUBLE_QUOTED ("...", O(N)-memoized closer validation, full YAML 1.2 escapes)
+    - SINGLE_QUOTED ('...', O(N)-memoized closer validation, '' unescaping)
+    - BLOCK_SCALAR (| / >, only when flow_depth == 0 in EXPECT_TOKEN, literal body)
+    - BLOCK_PLAIN (flow_depth == 0 plain scalar with exact YAML 1.2 parent-indent continuation)
+    - FLOW_PLAIN (flow_depth > 0 plain scalar terminated only by flow indicators/:/#/doc-markers)
+
+    Emits decoded scalar tokens separated by ``"\\n\\x01\\n"`` with exact 1-based
+    git LF line tracking (identical contract to Layer 1 CSafeLoader).
+    """
+    text = text.removeprefix("\ufeff")
+    norm, norm_lines, _, _, _, _, _, _ = _normalize_yaml_workflow_stdlib_core(text)
+    return norm, norm_lines
 
 
 def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | None:
