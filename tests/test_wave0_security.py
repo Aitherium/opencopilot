@@ -377,3 +377,126 @@ def test_t5_c4_01_guard_diff_scans_spaces_unicode_quoted_paths_and_noprefix(tmp_
     assert np_payload["finding_count"] >= 2
 
 
+def test_t5_c4_01_guard_diff_hunk_plus_plus_lines_do_not_reset_or_hijack_file(tmp_path: Path) -> None:
+    """T5-C4-01b: added lines starting with '++ ' (including '++ b/fake.py') must not reset or hijack cur_file."""
+    import sys
+
+    from opencopilot import guard
+
+    # Defensive octal bounds guard in _unquote_git_path: > 255 must never raise ValueError
+    assert guard._unquote_git_path(r"a\400b") == r"a\400b"
+    assert guard._unquote_git_path(r"\777") == r"\777"
+    assert guard._unquote_git_path(r"r\303\251sum\303\251.py") == "résumé.py"
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+
+    # 1. Python file adding '++ i', '++ b/fake.py', '++ section header', AWS secret, and eval() in the SAME hunk
+    py_repo = tmp_path / "repo_py_hunk"
+    py_repo.mkdir()
+    subprocess.run(["git", "-C", str(py_repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(py_repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(py_repo), "config", "user.name", "Sec"], check=True)
+    (py_repo / "app.py").write_text("i = 0\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(py_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(py_repo), "commit", "-q", "-m", "init"], check=True)
+
+    (py_repo / "app.py").write_text(
+        "i = 0\n"
+        "++ i\n"
+        '"""\n'
+        "++ b/fake.py\n"
+        "++ section header\n"
+        '"""\n'
+        f'AWS_KEY = "{fake_aws}"\n'
+        "eval(userInput)\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(py_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(py_repo), "commit", "-q", "-m", "add ++ lines and vulns"], check=True)
+
+    diff_map = _git_diff_added_lines(py_repo, "HEAD~1...HEAD")
+    assert set(diff_map.keys()) == {"app.py"}, f"unexpected files in diff map (hijacked?): {diff_map}"
+    assert {2, 3, 4, 5, 6, 7, 8}.issubset(diff_map["app.py"])
+
+    py_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(py_repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert py_proc.returncode == 1, f"py --diff failed: rc={py_proc.returncode} out={py_proc.stdout} err={py_proc.stderr}"
+    py_payload = json.loads(py_proc.stdout)
+    assert py_payload["scanned_files"] == 1
+    assert py_payload["finding_count"] >= 2
+    assert {f["file"] for f in py_payload["findings"]} == {"app.py"}
+    py_rules = {f["rule_id"] for f in py_payload["findings"]}
+    assert "OCG-SEC-001" in py_rules
+    assert "OCG-PY-001" in py_rules
+
+    # 2. JS file adding '++ i;', '++ b/fake.js', AWS secret, and new Function(userInput) in the SAME hunk
+    js_repo = tmp_path / "repo_js_hunk"
+    js_repo.mkdir()
+    subprocess.run(["git", "-C", str(js_repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(js_repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(js_repo), "config", "user.name", "Sec"], check=True)
+    (js_repo / "app.js").write_text("let i = 0;\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(js_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(js_repo), "commit", "-q", "-m", "init"], check=True)
+
+    (js_repo / "app.js").write_text(
+        "let i = 0;\n"
+        "++ i;\n"
+        "/*\n"
+        "++ b/fake.js\n"
+        "++ section header\n"
+        "*/\n"
+        f'const AWS_KEY = "{fake_aws}";\n'
+        "new Function(userInput)();\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(js_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(js_repo), "commit", "-q", "-m", "add js ++ i and vulns"], check=True)
+
+    js_diff_map = _git_diff_added_lines(js_repo, "HEAD~1...HEAD")
+    assert set(js_diff_map.keys()) == {"app.js"}, f"unexpected files in js diff map: {js_diff_map}"
+    assert {2, 3, 4, 5, 6, 7, 8}.issubset(js_diff_map["app.js"])
+
+    js_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(js_repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert js_proc.returncode == 1, f"js --diff failed: rc={js_proc.returncode} out={js_proc.stdout} err={js_proc.stderr}"
+    js_payload = json.loads(js_proc.stdout)
+    assert js_payload["scanned_files"] == 1
+    assert js_payload["finding_count"] >= 2
+    assert {f["file"] for f in js_payload["findings"]} == {"app.js"}
+    js_rules = {f["rule_id"] for f in js_payload["findings"]}
+    assert "OCG-SEC-001" in js_rules
+    assert "OCG-EXEC-003" in js_rules
+
+    # 3. Multi-file commit: file 1 adds '++ ' lines; file 2 after 'diff --git' is still parsed and scanned
+    (py_repo / "second.py").write_text(f'SECOND = "{fake_aws}"\n', encoding="utf-8")
+    (py_repo / "app.py").write_text(
+        (py_repo / "app.py").read_text(encoding="utf-8") + "++ i\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(py_repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(py_repo), "commit", "-q", "-m", "second file after ++ hunk"], check=True)
+    multi_map = _git_diff_added_lines(py_repo, "HEAD~1...HEAD")
+    assert set(multi_map.keys()) == {"app.py", "second.py"}
+    multi_proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(py_repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert multi_proc.returncode == 1
+    multi_payload = json.loads(multi_proc.stdout)
+    assert multi_payload["scanned_files"] == 2
+    assert any(f["file"] == "second.py" and f["rule_id"] == "OCG-SEC-001" for f in multi_payload["findings"])

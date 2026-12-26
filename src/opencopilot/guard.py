@@ -523,7 +523,11 @@ def _unquote_git_path(quoted: str) -> str:
                 i += 2
                 continue
             if i + 3 < n and all(c in "01234567" for c in quoted[i + 1 : i + 4]):
-                out.append(int(quoted[i + 1 : i + 4], 8))
+                val = int(quoted[i + 1 : i + 4], 8)
+                if val <= 255:
+                    out.append(val)
+                else:
+                    out.extend(quoted[i : i + 4].encode("utf-8", errors="surrogateescape"))
                 i += 4
                 continue
             out.extend(nxt.encode("utf-8", errors="surrogateescape"))
@@ -584,8 +588,12 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
     added: dict[str, set[int]] = {}
     cur_file: str | None = None
     cur_line = 0
+    in_hunk = False
     for raw in proc.stdout.splitlines():
-        if raw.startswith("+++ "):
+        if raw.startswith("diff --git "):
+            cur_file = None
+            in_hunk = False
+        elif not in_hunk and raw.startswith("+++ "):
             cur_file = _parse_diff_target_path(raw)
             if cur_file is not None:
                 added.setdefault(cur_file, set())
@@ -593,7 +601,8 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
             m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
             if m:
                 cur_line = int(m.group(1))
-        elif cur_file and raw.startswith("+") and not raw.startswith("+++"):
+                in_hunk = True
+        elif in_hunk and cur_file and raw.startswith("+"):
             added[cur_file].add(cur_line)
             cur_line += 1
     return added
