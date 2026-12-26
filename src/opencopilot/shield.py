@@ -192,37 +192,107 @@ def _inspect_shell_text_rm(text: str, *, depth: int = 0, cmd_pos_only: bool = Fa
     return None
 
 
+_JSON_STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_JSON_FLAT_STR_ARRAY_RE = re.compile(r'\[\s*(?:"(?:\\.|[^"\\])*"(?:\s*,\s*"(?:\\.|[^"\\])*")*)\s*\]')
+
+
+def _inspect_deep_json_text_rm(text: str) -> str | None:
+    """Fallback destructive-rm scan for JSON strings too deeply nested for json.loads()."""
+    for m in _JSON_FLAT_STR_ARRAY_RE.finditer(text):
+        try:
+            arr = json.loads(m.group(0))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(arr, list) and arr and all(isinstance(x, str) for x in arr):
+            hit = _match_rm_segment(arr)
+            if hit:
+                return hit
+    for m in _JSON_STRING_LITERAL_RE.finditer(text):
+        try:
+            decoded = json.loads(m.group(0))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(decoded, str):
+            hit = _inspect_shell_text_rm(decoded)
+            if hit:
+                return hit
+    return None
+
+
 def _inspect_value_rm(val: Any) -> str | None:
-    if isinstance(val, str):
-        stripped = val.lstrip()
-        if stripped.startswith(("{", "[")):
-            try:
-                parsed = json.loads(val)
-            except ValueError:
-                parsed = None
-            if parsed is not None:
-                hit = _inspect_value_rm(parsed)
+    stack: list[Any] = [val]
+    seen_containers: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            stripped = cur.lstrip()
+            if stripped.startswith(("{", "[")):
+                parsed: Any = None
+                hit_recursion = False
+                try:
+                    parsed = json.loads(cur, parse_int=lambda _s: 0)
+                except ValueError:
+                    parsed = None
+                except RecursionError:
+                    parsed = None
+                    hit_recursion = True
+                if parsed is not None:
+                    stack.append(parsed)
+                elif hit_recursion:
+                    deep_hit = _inspect_deep_json_text_rm(cur)
+                    if deep_hit:
+                        return deep_hit
+            hit = _inspect_shell_text_rm(cur)
+            if hit:
+                return hit
+        elif isinstance(cur, dict):
+            cid = id(cur)
+            if cid in seen_containers:
+                continue
+            seen_containers.add(cid)
+            stack.extend(reversed(list(cur.values())))
+        elif isinstance(cur, (list, tuple)):
+            cid = id(cur)
+            if cid in seen_containers:
+                continue
+            seen_containers.add(cid)
+            if cur and all(isinstance(x, (str, int, float, bool)) for x in cur):
+                tokens = [str(x) for x in cur]
+                hit = _match_rm_segment(tokens)
                 if hit:
                     return hit
-        return _inspect_shell_text_rm(val)
-    if isinstance(val, dict):
-        for v in val.values():
-            hit = _inspect_value_rm(v)
-            if hit:
-                return hit
-        return None
-    if isinstance(val, (list, tuple)):
-        if val and all(isinstance(x, (str, int, float, bool)) for x in val):
-            tokens = [str(x) for x in val]
-            hit = _match_rm_segment(tokens)
-            if hit:
-                return hit
-        for item in val:
-            hit = _inspect_value_rm(item)
-            if hit:
-                return hit
-        return None
+            stack.extend(reversed(cur))
     return None
+
+
+def _serialize_arguments_safe(arguments: Any) -> str:
+    if isinstance(arguments, str):
+        return arguments
+    try:
+        return json.dumps(arguments, sort_keys=True)
+    except (RecursionError, TypeError, ValueError):
+        parts: list[str] = []
+        stack: list[Any] = [arguments]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                cid = id(cur)
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                for k, v in reversed(list(cur.items())):
+                    stack.append(v)
+                    stack.append(k)
+            elif isinstance(cur, (list, tuple)):
+                cid = id(cur)
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                stack.extend(reversed(cur))
+            elif cur is not None:
+                parts.append(str(cur))
+        return "\n".join(parts)
 
 
 def find_destructive_rm(payload: Any) -> str | None:
@@ -291,7 +361,7 @@ def redact_secrets(text: str) -> dict:
 
 def guard_tool_call(tool_name: str, arguments: dict | str) -> ShieldVerdict:
     """Pre-execution safety check for agent tool calls."""
-    serialized = arguments if isinstance(arguments, str) else json.dumps(arguments, sort_keys=True)
+    serialized = _serialize_arguments_safe(arguments)
     matches: list[dict] = []
     max_risk = 0.0
 

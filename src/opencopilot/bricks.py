@@ -252,7 +252,7 @@ def probe_worldmodel_fast(timeout_s: float = 0.8) -> dict[str, Any]:
                 parsed = json.loads(cfg.read_text(encoding="utf-8"))
                 if isinstance(parsed, dict) and parsed.get("fast_url"):
                     url = str(parsed["fast_url"]).strip().rstrip("/")
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 pass
     if not url:
         url = "http://127.0.0.1:8129"
@@ -267,6 +267,7 @@ def probe_worldmodel_fast(timeout_s: float = 0.8) -> dict[str, Any]:
     except (
         OSError,
         ValueError,
+        RecursionError,
         urllib.error.URLError,
         ssl.SSLError,
         http.client.HTTPException,
@@ -288,6 +289,7 @@ def _probe_awsh_daemon(timeout_s: float = 0.6) -> dict[str, Any]:
     except (
         OSError,
         ValueError,
+        RecursionError,
         urllib.error.URLError,
         ssl.SSLError,
         http.client.HTTPException,
@@ -754,7 +756,7 @@ def list_receipts(limit: int = 20) -> dict[str, Any]:
                     return parsed
                 if isinstance(parsed, list):
                     return {"ok": True, "source": "awmodel", "count": len(parsed), "receipts": parsed}
-        except (OSError, subprocess.SubprocessError, ValueError):
+        except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
             pass
 
     env_ledger = (os.environ.get("AITHER_RECEIPT_LEDGER") or "").strip()
@@ -768,7 +770,7 @@ def list_receipts(limit: int = 20) -> dict[str, Any]:
                     continue
                 try:
                     obj = json.loads(stripped)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(obj, dict):
                     entries.append(obj)
@@ -907,7 +909,7 @@ def attest_latest_receipt(*, ledger_path: str | Path | None = None) -> dict[str,
                     continue
                 try:
                     obj = json.loads(stripped)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(obj, dict):
                     latest = obj
@@ -932,7 +934,7 @@ def attest_latest_receipt(*, ledger_path: str | Path | None = None) -> dict[str,
                     items = parsed.get("receipts") if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
                     if isinstance(items, list) and items and isinstance(items[0], dict):
                         latest = items[0]
-            except (OSError, subprocess.SubprocessError, ValueError):
+            except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
                 pass
 
     if latest is None:
@@ -998,7 +1000,7 @@ def verify_futures(
                 parsed = json.loads(proc.stdout.strip())
                 if isinstance(parsed, dict) and parsed.get("futures"):
                     return parsed
-        except (OSError, subprocess.SubprocessError, ValueError):
+        except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
             pass
 
     # Zero-dependency stdlib fallback: MicroSec gate + isolated universe sandbox + Python probe + posterior ranking.

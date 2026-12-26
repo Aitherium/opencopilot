@@ -370,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             try:
                 cands = json.loads(args.candidates_json)
-            except ValueError as exc:
+            except (ValueError, RecursionError) as exc:
                 print(json.dumps({"ok": False, "error": f"Invalid --candidates-json: {exc}"}))
                 return 2
             res = verify_futures(

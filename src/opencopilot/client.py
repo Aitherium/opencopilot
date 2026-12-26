@@ -206,7 +206,7 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
             return {}
         data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -561,6 +561,7 @@ def probe_router_8150(
             OSError,
             http.client.HTTPException,
             ValueError,
+            RecursionError,
         ) as exc:
             last_error = f"{scheme}: {exc}"
             continue
@@ -1004,7 +1005,7 @@ def _http_json(
         raw = exc.read().decode("utf-8", errors="replace")
         try:
             body = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             body = {"error": raw[:300]}
         return exc.code, body
 

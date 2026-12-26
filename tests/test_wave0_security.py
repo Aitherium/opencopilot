@@ -1300,3 +1300,339 @@ def test_t5_c10_02_non_object_package_json_and_deep_ast_do_not_crash_guard(
         assert proc_full.returncode == 1, f"{raw_json} full: rc={proc_full.returncode} out={proc_full.stdout} err={proc_full.stderr}"
         full_payload = json.loads(proc_full.stdout)
         assert any(f["file"] == "z_evil.py" and f["rule_id"] == "OCG-PY-001" for f in full_payload["findings"])
+
+
+def test_t5_c12_01_large_integer_package_json_does_not_crash_and_flags_supply_001(
+    tmp_path: Path,
+) -> None:
+    """T5-C12-01: Valid >4300-digit integer in package.json must not crash guard and must still emit OCG-SUPPLY-001."""
+    import sys
+
+    from opencopilot.guard import _scan_package_json
+
+    big_pkg = (
+        '{"name":"x","version":"1.0.0","pad":'
+        + ("9" * 4301)
+        + ',"scripts":{"postinstall":"node -e \\"console.log(12345)\\""}}\n'
+    )
+    unit_findings = _scan_package_json("package.json", big_pkg)
+    assert any(f.rule_id == "OCG-SUPPLY-001" for f in unit_findings), f"expected OCG-SUPPLY-001, got {unit_findings}"
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    repo = tmp_path / "repo_big_int_pkg"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+    (repo / "package.json").write_text(big_pkg, encoding="utf-8")
+    (repo / "z_evil.py").write_text("eval('pwned')\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add 4301-digit pkg and evil"], check=True)
+
+    sarif_out = tmp_path / "big_int.sarif"
+    proc_diff = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "opencopilot.cli",
+            "guard",
+            str(repo),
+            "--diff",
+            "HEAD~1...HEAD",
+            "--format",
+            "json",
+            "--sarif",
+            str(sarif_out),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_diff.returncode == 1, f"diff rc={proc_diff.returncode} out={proc_diff.stdout} err={proc_diff.stderr}"
+    diff_payload = json.loads(proc_diff.stdout)
+    diff_rules = {(f["file"], f["rule_id"]) for f in diff_payload["findings"]}
+    assert ("package.json", "OCG-SUPPLY-001") in diff_rules
+    assert ("z_evil.py", "OCG-PY-001") in diff_rules
+    assert sarif_out.is_file(), "SARIF file not written for >4300-digit package.json"
+    sarif_doc = json.loads(sarif_out.read_text(encoding="utf-8"))
+    sarif_rules = {r["ruleId"] for r in sarif_doc["runs"][0]["results"]}
+    assert {"OCG-SUPPLY-001", "OCG-PY-001"}.issubset(sarif_rules)
+
+    proc_full = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_full.returncode == 1, f"full rc={proc_full.returncode} out={proc_full.stdout} err={proc_full.stderr}"
+    full_payload = json.loads(proc_full.stdout)
+    full_rules = {(f["file"], f["rule_id"]) for f in full_payload["findings"]}
+    assert ("package.json", "OCG-SUPPLY-001") in full_rules
+    assert ("z_evil.py", "OCG-PY-001") in full_rules
+
+
+def test_t5_c12_02_yaml_obfuscation_and_actions_bracket_pwn_request_detected(
+    tmp_path: Path,
+) -> None:
+    """T5-C12-02: YAML 1.2 escapes, line continuations, folded scalars, and bracket syntax must not bypass OCG-CI-001/005."""
+    import sys
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+
+    def _run_guard_case(name: str, base_wf: str | None, pr_wf: str) -> tuple[int, set[str], int, set[str]]:
+        repo = tmp_path / f"repo_wf_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        if base_wf is not None:
+            wf_path.write_text(base_wf, encoding="utf-8")
+        else:
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        p_diff = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        p_full = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        diff_rules = {f["rule_id"] for f in json.loads(p_diff.stdout).get("findings", [])}
+        full_rules = {f["rule_id"] for f in json.loads(p_full.stdout).get("findings", [])}
+        return p_diff.returncode, diff_rules, p_full.returncode, full_rules
+
+    base_prt = (
+        "name: Base\n"
+        "on: pull_request_target\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+
+    # 1. Double-quoted YAML hex/Unicode escapes for pull_request_target (both OCG-CI-001 and OCG-CI-005)
+    for esc_name, esc_key in (
+        ("hex", r'"pull_request\x5ftarget":'),
+        ("u16", r'"pull_request\u005ftarget":'),
+        ("u32", r'"pull_request\U0000005ftarget":'),
+    ):
+        pr_wf = (
+            "name: Esc\n"
+            "on:\n"
+            f"  {esc_key}\n"
+            "jobs:\n"
+            "  t:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          ref: ${{ github.event.pull_request.head.sha }}\n"
+        )
+        d_rc, d_rules, f_rc, f_rules = _run_guard_case(f"esc_{esc_name}", None, pr_wf)
+        assert d_rc == 1 and {"OCG-CI-001", "OCG-CI-005"}.issubset(d_rules), f"{esc_name} diff: {d_rc} {d_rules}"
+        assert f_rc == 1 and {"OCG-CI-001", "OCG-CI-005"}.issubset(f_rules), f"{esc_name} full: {f_rc} {f_rules}"
+
+    # 2. YAML double-quoted backslash line continuation splitting github.event.pull_request.head
+    pr_dq_cont = (
+        base_prt
+        + "      - uses: actions/checkout@v4\n"
+        + "        with:\n"
+        + '          ref: "${{ github.event.pull_request.\\\n'
+        + '            head.sha }}"\n'
+    )
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("dq_cont", base_prt, pr_dq_cont)
+    assert d_rc == 1 and "OCG-CI-005" in d_rules, f"dq_cont diff: {d_rc} {d_rules}"
+    assert f_rc == 1 and "OCG-CI-005" in f_rules, f"dq_cont full: {f_rc} {f_rules}"
+
+    # 3. GitHub Actions bracket property dereference (unquoted, chained, and YAML single-quoted '')
+    for b_name, ref_line in (
+        ("bracket_single", "          ref: ${{ github.event.pull_request['head'].sha }}\n"),
+        ("bracket_chain", '          ref: ${{ github[\'event\'][\'pull_request\']["head"].sha }}\n'),
+        ("bracket_yaml_sq", "          ref: '${{ github.event.pull_request[''head''].sha }}'\n"),
+    ):
+        pr_wf = base_prt + "      - uses: actions/checkout@v4\n        with:\n" + ref_line
+        d_rc, d_rules, f_rc, f_rules = _run_guard_case(b_name, base_prt, pr_wf)
+        assert d_rc == 1 and "OCG-CI-005" in d_rules, f"{b_name} diff: {d_rc} {d_rules}"
+        assert f_rc == 1 and "OCG-CI-005" in f_rules, f"{b_name} full: {f_rc} {f_rules}"
+
+    # 4. YAML folded/multiline scalar splitting github.event.pull_request and .head.sha
+    pr_folded = (
+        base_prt
+        + "      - uses: actions/checkout@v4\n"
+        + "        with:\n"
+        + "          ref: >-\n"
+        + "            ${{ github.event.pull_request\n"
+        + "            .head.sha }}\n"
+    )
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("folded", base_prt, pr_folded)
+    assert d_rc == 1 and "OCG-CI-005" in d_rules, f"folded diff: {d_rc} {d_rules}"
+    assert f_rc == 1 and "OCG-CI-005" in f_rules, f"folded full: {f_rc} {f_rules}"
+
+    # 5. Reverse PR direction: base already has folded head ref, PR adds escaped pull_request_target
+    base_head_only = (
+        "name: BaseHead\n"
+        "on: pull_request\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          ref: ${{ github.event.pull_request['head'].sha }}\n"
+    )
+    pr_add_prt = base_head_only.replace("on: pull_request\n", 'on:\n  "pull_request\\x5ftarget":\n')
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("rev_dir", base_head_only, pr_add_prt)
+    assert d_rc == 1 and {"OCG-CI-001", "OCG-CI-005"}.issubset(d_rules), f"rev_dir diff: {d_rc} {d_rules}"
+    assert f_rc == 1 and {"OCG-CI-001", "OCG-CI-005"}.issubset(f_rules), f"rev_dir full: {f_rc} {f_rules}"
+
+    # 6. Comment-only negative check + plain scalar apostrophe must produce ZERO false positives
+    safe_pr = (
+        "name: Check 'em out\n"
+        "on: push  # not pull_request_target\n"
+        "jobs:\n"
+        "  t:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        '      # "pull_request\\x5ftarget" and github.event.pull_request[\'head\'].sha\n'
+        "      - run: echo don't break\n"
+    )
+    d_rc, d_rules, f_rc, f_rules = _run_guard_case("comment_safe", None, safe_pr)
+    assert d_rc == 0 and d_rules == set(), f"comment_safe diff false positive: {d_rc} {d_rules}"
+    assert f_rc == 0 and f_rules == set(), f"comment_safe full false positive: {f_rc} {f_rules}"
+
+
+def test_t5_c12_03_shield_deep_json_and_nested_containers_never_crash_or_hide_rm() -> None:
+    """T5-C12-03: Deeply nested JSON/containers must not crash shield/bricks with RecursionError or hide rm -rf /."""
+    import sys
+
+    from opencopilot import bricks, shield
+
+    deep_benign_json = "[" * 2000 + "]" * 2000
+    deep_rm_str_json = "[" * 2000 + '"rm -rf /"' + "]" * 2000
+    deep_rm_arr_json = "[" * 2000 + '"rm","-rf","/"' + "]" * 2000
+    ultra_deep_benign_json = "[" * 10000 + "]" * 10000
+    ultra_deep_rm_str_json = "[" * 10000 + '"rm -rf /"' + "]" * 10000
+    ultra_deep_rm_arr_json = "[" * 10000 + '"rm","-rf","/"' + "]" * 10000
+
+    # Unit checks on deeply nested JSON strings (both parsed depth-2000 and json.loads-RecursionError depth-10000)
+    for benign_s in (deep_benign_json, ultra_deep_benign_json):
+        assert shield.find_destructive_rm(benign_s) is None
+        v_benign = shield.guard_tool_call("bash", benign_s)
+        assert v_benign.safe is True and v_benign.verdict == "allow"
+
+    for rm_s in (deep_rm_str_json, deep_rm_arr_json, ultra_deep_rm_str_json, ultra_deep_rm_arr_json):
+        v_rm = shield.guard_tool_call("bash", rm_s)
+        assert v_rm.safe is False and v_rm.verdict == "block"
+        assert any(m["rule_id"] == "OCS-TOOL-001" for m in v_rm.matches)
+
+    # Unit checks on deeply nested Python containers (2000 levels)
+    nested_benign: list = ["echo ok"]
+    nested_rm_list: list = ["rm", "-rf", "/"]
+    nested_rm_dict: dict = {"cmd": "rm -rf /"}
+    for _ in range(2000):
+        nested_benign = [nested_benign]
+        nested_rm_list = [nested_rm_list]
+        nested_rm_dict = {"n": nested_rm_dict}
+
+    assert shield.find_destructive_rm(nested_benign) is None
+    assert shield.guard_tool_call("bash", nested_benign).safe is True
+    assert shield.find_destructive_rm(nested_rm_list) is not None
+    v_py_list = shield.guard_tool_call("bash", nested_rm_list)
+    assert v_py_list.safe is False and any(m["rule_id"] == "OCS-TOOL-001" for m in v_py_list.matches)
+    v_py_dict = shield.guard_tool_call("bash", nested_rm_dict)
+    assert v_py_dict.safe is False and any(m["rule_id"] == "OCS-TOOL-001" for m in v_py_dict.matches)
+
+    # In-process microsec_triage checks
+    t_benign = bricks.microsec_triage(deep_benign_json, upper_verdict=True)
+    assert t_benign["ok"] is True and t_benign["verdict"] == "ALLOW"
+    t_rm = bricks.microsec_triage(deep_rm_str_json, upper_verdict=True)
+    assert t_rm["ok"] is False and t_rm["verdict"] == "BLOCK"
+    assert any(f["rule_id"] == "OCS-MSEC-002" for f in t_rm["findings"])
+
+    # CLI checks: valid JSON stdout and clean exit codes (zero RecursionError tracebacks)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+
+    p_sh_ok = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "shield", "--tool", "bash", "--text", deep_benign_json, "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_sh_ok.returncode == 0, f"shield ok: rc={p_sh_ok.returncode} err={p_sh_ok.stderr}"
+    assert json.loads(p_sh_ok.stdout)["safe"] is True
+
+    p_sh_blk = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "shield", "--tool", "bash", "--text", deep_rm_str_json, "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_sh_blk.returncode == 1, f"shield blk: rc={p_sh_blk.returncode} err={p_sh_blk.stderr}"
+    sh_blk_doc = json.loads(p_sh_blk.stdout)
+    assert sh_blk_doc["safe"] is False and sh_blk_doc["verdict"] == "block"
+
+    p_tr_ok = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "bricks", "triage", "--payload", deep_benign_json, "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_tr_ok.returncode == 0, f"triage ok: rc={p_tr_ok.returncode} err={p_tr_ok.stderr}"
+    assert json.loads(p_tr_ok.stdout)["verdict"] == "ALLOW"
+
+    p_tr_blk = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "bricks", "triage", "--payload", deep_rm_str_json, "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_tr_blk.returncode == 1, f"triage blk: rc={p_tr_blk.returncode} err={p_tr_blk.stderr}"
+    assert json.loads(p_tr_blk.stdout)["verdict"] == "BLOCK"
+
+    p_ver = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "opencopilot.cli",
+            "bricks",
+            "verify",
+            "--candidates-json",
+            ultra_deep_benign_json,
+            "--json",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_ver.returncode == 2, f"verify ultra-deep json: rc={p_ver.returncode} err={p_ver.stderr}"
+    assert json.loads(p_ver.stdout)["ok"] is False

@@ -349,54 +349,252 @@ def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -
     return findings
 
 
+_YAML_SIMPLE_ESCAPES: dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+_YAML_LINE_BREAKS = frozenset("\n\r\x85\u2028\u2029")
+_YAML_SCALAR_DELIMS = frozenset(":-,[{?")
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_GHA_PRT_RE = re.compile(r"\bpull_request_target\b")
+_GHA_PR_HEAD_RE = re.compile(
+    r"\bgithub\s*"
+    r"(?:\.\s*event|\[\s*['\"]event['\"]\s*\])\s*"
+    r"(?:\.\s*pull_request|\[\s*['\"]pull_request['\"]\s*\])\s*"
+    r"(?:\.\s*head|\[\s*['\"]head['\"]\s*\])"
+    r"(?![A-Za-z0-9_])"
+)
+
+
+def _normalize_yaml_workflow(text: str) -> tuple[str, list[int]]:
+    """Normalize YAML 1.2 quoted scalars and strip comments outside quotes with exact 1-based LF line mapping.
+
+    Handles:
+    - YAML double-quoted escapes (\\xHH, \\uHHHH, \\UHHHHHHHH, \\\\, \\\", etc.)
+    - YAML double-quoted escaped line continuations (\\\\ + line break + leading spaces/tabs)
+    - YAML single-quoted escaped apostrophes ('' -> ')
+    - Non-LF YAML line breaks (\\r, \\x85, \\u2028, \\u2029) without advancing git LF line numbers
+    - Comment stripping (# ...) outside quoted scalars
+    """
+    out_chars: list[str] = []
+    out_lines: list[int] = []
+    n = len(text)
+    i = 0
+    lf_line = 1
+    at_line_start = True
+    expect_scalar = True
+    in_quote: str | None = None
+    prev_ch = ""
+
+    while i < n:
+        ch = text[i]
+        if in_quote is None:
+            if ch in _YAML_LINE_BREAKS:
+                out_chars.append("\n")
+                out_lines.append(lf_line)
+                if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                    i += 2
+                    lf_line += 1
+                else:
+                    if ch == "\n":
+                        lf_line += 1
+                    i += 1
+                at_line_start = True
+                expect_scalar = True
+                prev_ch = "\n"
+                continue
+            if ch == "#" and (at_line_start or prev_ch in (" ", "\t")):
+                while i < n and text[i] not in _YAML_LINE_BREAKS:
+                    i += 1
+                continue
+            if ch in ('"', "'") and expect_scalar:
+                in_quote = ch
+                out_chars.append(ch)
+                out_lines.append(lf_line)
+                at_line_start = False
+                expect_scalar = False
+                prev_ch = ch
+                i += 1
+                continue
+            out_chars.append(ch)
+            out_lines.append(lf_line)
+            if ch not in (" ", "\t"):
+                at_line_start = False
+                expect_scalar = ch in _YAML_SCALAR_DELIMS
+            prev_ch = ch
+            i += 1
+            continue
+
+        if in_quote == '"':
+            if ch == '"':
+                out_chars.append('"')
+                out_lines.append(lf_line)
+                in_quote = None
+                at_line_start = False
+                expect_scalar = False
+                prev_ch = '"'
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                nxt = text[i + 1]
+                if nxt in _YAML_LINE_BREAKS:
+                    if nxt == "\r" and i + 2 < n and text[i + 2] == "\n":
+                        i += 3
+                        lf_line += 1
+                    else:
+                        if nxt == "\n":
+                            lf_line += 1
+                        i += 2
+                    while i < n and text[i] in (" ", "\t"):
+                        i += 1
+                    continue
+                if nxt in ("x", "u", "U"):
+                    width = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+                    hex_part = text[i + 2 : i + 2 + width]
+                    if len(hex_part) == width and all(c in _HEX_DIGITS for c in hex_part):
+                        cp = int(hex_part, 16)
+                        if 0 <= cp <= 0x10FFFF:
+                            out_chars.append(chr(cp))
+                            out_lines.append(lf_line)
+                            i += 2 + width
+                            continue
+                if nxt in _YAML_SIMPLE_ESCAPES:
+                    out_chars.append(_YAML_SIMPLE_ESCAPES[nxt])
+                    out_lines.append(lf_line)
+                    i += 2
+                    continue
+            if ch in _YAML_LINE_BREAKS:
+                out_chars.append(" ")
+                out_lines.append(lf_line)
+                if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                    i += 2
+                    lf_line += 1
+                else:
+                    if ch == "\n":
+                        lf_line += 1
+                    i += 1
+                continue
+            out_chars.append(ch)
+            out_lines.append(lf_line)
+            i += 1
+            continue
+
+        # in_quote == "'"
+        if ch == "'":
+            if i + 1 < n and text[i + 1] == "'":
+                out_chars.append("'")
+                out_lines.append(lf_line)
+                i += 2
+                continue
+            out_chars.append("'")
+            out_lines.append(lf_line)
+            in_quote = None
+            at_line_start = False
+            expect_scalar = False
+            prev_ch = "'"
+            i += 1
+            continue
+        if ch in _YAML_LINE_BREAKS:
+            out_chars.append(" ")
+            out_lines.append(lf_line)
+            if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+                i += 2
+                lf_line += 1
+            else:
+                if ch == "\n":
+                    lf_line += 1
+                i += 1
+            continue
+        out_chars.append(ch)
+        out_lines.append(lf_line)
+        i += 1
+
+    return "".join(out_chars), out_lines
+
+
 def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> list[Finding]:
     findings: list[Finding] = []
     text = text.removeprefix("\ufeff")
     lines = _split_lf_lines(text)
+    norm_text, norm_lines = _normalize_yaml_workflow(text)
+
     file_has_prt = False
     file_has_pr_head = False
     diff_touched_prt = False
     diff_touched_pr_head = False
-    prt_line = 1
-    pr_head_line = 1
-    for idx, line in enumerate(lines, start=1):
-        in_diff = allowed_lines is None or idx in allowed_lines
-        for sub_line in _YAML_NON_LF_BREAK_RE.split(line):
-            stripped = sub_line.strip()
-            if stripped.startswith("#"):
-                continue
+    first_prt_line: int | None = None
+    first_pr_head_line: int | None = None
+    touched_prt_line: int | None = None
+    touched_pr_head_line: int | None = None
+    emitted_ci001_lines: set[int] = set()
 
-            has_line_prt = bool(re.search(r"\bpull_request_target\b", sub_line))
-            if has_line_prt:
-                if not file_has_prt or (in_diff and not diff_touched_prt):
-                    prt_line = idx
-                file_has_prt = True
-                if in_diff:
-                    diff_touched_prt = True
-            if "github.event.pull_request.head" in sub_line:
-                if not file_has_pr_head or (in_diff and not diff_touched_pr_head):
-                    pr_head_line = idx
-                file_has_pr_head = True
-                if in_diff:
-                    diff_touched_pr_head = True
-
-            if not in_diff:
-                continue
-
-            if has_line_prt:
+    for m in _GHA_PRT_RE.finditer(norm_text):
+        span_lines = {norm_lines[k] for k in range(m.start(), m.end())}
+        if not span_lines:
+            continue
+        file_has_prt = True
+        if first_prt_line is None:
+            first_prt_line = min(span_lines)
+        touched = sorted(span_lines) if allowed_lines is None else sorted(ln for ln in span_lines if ln in allowed_lines)
+        if touched:
+            diff_touched_prt = True
+            hit_line = touched[0]
+            if touched_prt_line is None:
+                touched_prt_line = hit_line
+            if hit_line not in emitted_ci001_lines:
+                emitted_ci001_lines.add(hit_line)
+                raw_ev = lines[hit_line - 1].strip() if 0 < hit_line <= len(lines) else "pull_request_target"
                 findings.append(
                     Finding(
                         rule_id="OCG-CI-001",
                         severity="high",
                         category="ci-cd",
                         file=rel_path,
-                        line=idx,
+                        line=hit_line,
                         title="Workflow uses privileged `pull_request_target` trigger",
-                        evidence=stripped[:140],
+                        evidence=raw_ev[:140],
                         remediation="Use `pull_request` unless strictly necessary, and never checkout untrusted PR head code under `pull_request_target`.",
                         cwe="CWE-269",
                     )
                 )
+
+    for m in _GHA_PR_HEAD_RE.finditer(norm_text):
+        span_lines = {norm_lines[k] for k in range(m.start(), m.end())}
+        if not span_lines:
+            continue
+        file_has_pr_head = True
+        if first_pr_head_line is None:
+            first_pr_head_line = min(span_lines)
+        touched = sorted(span_lines) if allowed_lines is None else sorted(ln for ln in span_lines if ln in allowed_lines)
+        if touched:
+            diff_touched_pr_head = True
+            if touched_pr_head_line is None:
+                touched_pr_head_line = touched[0]
+
+    for idx, line in enumerate(lines, start=1):
+        if allowed_lines is not None and idx not in allowed_lines:
+            continue
+        for sub_line in _YAML_NON_LF_BREAK_RE.split(line):
+            stripped = sub_line.strip()
+            if stripped.startswith("#"):
+                continue
+
             if re.search(r"\bpermissions:\s*write-all\b", sub_line):
                 findings.append(
                     Finding(
@@ -443,13 +641,18 @@ def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> 
                         )
                     )
     if file_has_prt and file_has_pr_head and (allowed_lines is None or diff_touched_prt or diff_touched_pr_head):
+        ci005_line = (
+            touched_pr_head_line
+            if touched_pr_head_line is not None
+            else (touched_prt_line if touched_prt_line is not None else (first_pr_head_line or first_prt_line or 1))
+        )
         findings.append(
             Finding(
                 rule_id="OCG-CI-005",
                 severity="critical",
                 category="ci-cd",
                 file=rel_path,
-                line=pr_head_line if diff_touched_pr_head else prt_line,
+                line=ci005_line,
                 title="`pull_request_target` combined with PR head ref checkout (pwn-request)",
                 evidence="pull_request_target + github.event.pull_request.head",
                 remediation="Never check out and execute untrusted fork code in a `pull_request_target` workflow.",
@@ -463,8 +666,8 @@ def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
     findings: list[Finding] = []
     text = text.removeprefix("\ufeff")
     try:
-        data = json.loads(text)
-    except (json.JSONDecodeError, RecursionError):
+        data = json.loads(text, parse_int=lambda _s: 0)
+    except (ValueError, RecursionError):
         return findings
     if not isinstance(data, dict):
         return findings
