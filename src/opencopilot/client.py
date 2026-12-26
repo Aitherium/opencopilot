@@ -346,6 +346,13 @@ def load_aither_auth_profile() -> dict[str, Any]:
     return out
 
 
+def _host_matches_domain(host: str, domain: str) -> bool:
+    """Return True only when *host* equals *domain* or is a strict subdomain of it."""
+    h = (host or "").strip().lower().rstrip(".")
+    d = domain.strip().lower().rstrip(".")
+    return bool(h) and (h == d or h.endswith(f".{d}"))
+
+
 def resolve_auth_token(explicit: str | None = None, *, base_url: str | None = None) -> str | None:
     """Resolve auth bearer across explicit arg, provider env vars, ``~/.aither/``, and ``tui/.env``."""
     if isinstance(explicit, str) and explicit.strip():
@@ -356,15 +363,15 @@ def resolve_auth_token(explicit: str | None = None, *, base_url: str | None = No
         host = (urllib.parse.urlparse(base_url).hostname or "").strip().lower()
 
     provider_priority: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
-    if host.endswith("openrouter.ai"):
+    if _host_matches_domain(host, "openrouter.ai"):
         provider_priority.append((("OPENROUTER_API_KEY",), ("openrouter",)))
-    elif host.endswith("deepseek.com"):
+    elif _host_matches_domain(host, "deepseek.com"):
         provider_priority.append((("DEEPSEEK_API_KEY",), ("deepseek",)))
-    elif host.endswith("openai.com"):
+    elif _host_matches_domain(host, "openai.com"):
         provider_priority.append((("OPENAI_API_KEY",), ("openai",)))
-    elif host.endswith("anthropic.com"):
+    elif _host_matches_domain(host, "anthropic.com"):
         provider_priority.append((("ANTHROPIC_API_KEY",), ("anthropic",)))
-    elif host.endswith("googleapis.com"):
+    elif _host_matches_domain(host, "googleapis.com"):
         provider_priority.append((("GEMINI_API_KEY", "GOOGLE_API_KEY"), ("gemini", "google")))
 
     pkeys = load_aither_provider_keys()
@@ -583,8 +590,8 @@ def resolve_cloud_router_url() -> str:
 
     inf = cfg.get("inference_url")
     if isinstance(inf, str) and inf.strip():
-        host = (urllib.parse.urlparse(inf).hostname or "").strip().lower()
-        if host.endswith("aitherium.com") and host != "api.aitherium.com" and not _is_internal_tls_host(host):
+        host = (urllib.parse.urlparse(inf).hostname or "").strip().lower().rstrip(".")
+        if _host_matches_domain(host, "aitherium.com") and host != "api.aitherium.com" and not _is_internal_tls_host(host):
             return _normalize_v1_base_url(inf)
 
     return DEFAULT_CLOUD_ROUTER
@@ -745,10 +752,10 @@ def resolve_default_model(
             return str(PRESETS[preset]["model"])
         parsed = urllib.parse.urlparse(base_url)
         host = (parsed.hostname or "").strip().lower()
-        if parsed.port == 8150 or host.endswith("aitherium.com") or (
-            preset in ("hybrid-deepseek", "cloud-byok", "byok-starter") and host.endswith("deepseek.com")
+        if parsed.port == 8150 or _host_matches_domain(host, "aitherium.com") or (
+            preset in ("hybrid-deepseek", "cloud-byok", "byok-starter") and _host_matches_domain(host, "deepseek.com")
         ) or (
-            preset in ("hybrid-neon", "cloud-byok", "byok-starter") and host.endswith("googleapis.com")
+            preset in ("hybrid-neon", "cloud-byok", "byok-starter") and _host_matches_domain(host, "googleapis.com")
         ):
             return str(PRESETS[preset]["model"])
 

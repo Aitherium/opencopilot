@@ -500,7 +500,7 @@ def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int
     """Return {rel_path: {added_line_numbers}} for a git diff range."""
     safe_range = _validate_diff_range(diff_range)
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "-U0", safe_range, "--"],
+        ["git", "-C", str(repo_root), "-c", "core.quotePath=false", "diff", "-U0", safe_range, "--"],
         capture_output=True,
         text=True,
         check=False,
@@ -574,13 +574,19 @@ def scan_repository(
                     single_targets.append((cand, rel_out, lines))
             targets = single_targets
         else:
-            diff_root = repo_root
+            diff_root = _resolve_git_toplevel(repo_root)
             diff_map = _git_diff_added_lines(diff_root, diff_range)
-            targets = [
-                (diff_root / rel, rel, lines)
-                for rel, lines in diff_map.items()
-                if lines and (diff_root / rel).is_file()
-            ]
+            dir_targets: list[tuple[Path, str, set[int] | None]] = []
+            for rel, lines in diff_map.items():
+                if not lines:
+                    continue
+                cand = (diff_root / rel).resolve()
+                if not cand.is_file():
+                    continue
+                if not cand.is_relative_to(repo_root):
+                    continue
+                dir_targets.append((cand, rel, lines))
+            targets = dir_targets
     elif repo_root.is_file():
         norm_posix = repo_root.as_posix()
         rel_single = (

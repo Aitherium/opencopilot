@@ -154,3 +154,101 @@ def test_publish_pypi_workflow_pins_third_party_action_to_sha() -> None:
     assert "pypa/gh-action-pypi-publish@release/v1" not in wf_text
     assert re.search(r"pypa/gh-action-pypi-publish@[0-9a-f]{40}\b", wf_text)
 
+
+def test_guard_subdir_diff_scans_in_scope_changes_and_excludes_out_of_scope(tmp_path: Path) -> None:
+    """T5-C2-03: opencopilot guard <subdir> --diff <range> must resolve git toplevel and scan files inside <subdir>."""
+    import sys
+
+    repo = tmp_path / "repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "other").mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    (repo / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "other" / "clean.py").write_text("y = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    fake_aws = "AKIA" + "IOSFODNN7EXAMPLE"
+    (repo / "src" / "app.py").write_text(
+        f'x = 1\nAWS = "{fake_aws}"\nimport subprocess\neval(cmd)\nsubprocess.run(cmd, shell=True)\n',
+        encoding="utf-8",
+    )
+    (repo / "other" / "leak.py").write_text(f'OTHER = "{fake_aws}"\n', encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "add vulns"], check=True)
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo / "src"), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, f"expected rc=1, got {proc.returncode}: stdout={proc.stdout} stderr={proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["scanned_files"] == 1
+    assert payload["finding_count"] >= 2
+    assert all(f["file"].startswith("src/") for f in payload["findings"])
+    assert not any("other/" in f["file"] for f in payload["findings"])
+
+
+def test_client_host_matches_domain_blocks_subdomain_spoofs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T5-C2-04: bare .endswith() lookalike domains must never leak provider keys or spoof Aitherium router."""
+    from opencopilot import client
+
+    aither_home = tmp_path / ".aither"
+    aither_home.mkdir()
+    (aither_home / "config.json").write_text(
+        json.dumps({"inference_url": "https://evil-aitherium.com/v1"}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AITHER_HOME", str(aither_home))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-victim-openai-secret")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-v1-victim-openrouter-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-victim-anthropic-secret")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-victim-deepseek-secret")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-victim-gemini-secret")
+    monkeypatch.setenv("AITHER_ROUTER_KEY", "aither-router-only-key")
+    monkeypatch.delenv("AITHER_CLOUD_ROUTER_URL", raising=False)
+    monkeypatch.delenv("AITHER_DEFAULT_MODEL", raising=False)
+    monkeypatch.delenv("AITHER_MODEL", raising=False)
+
+    # Spoofed lookalike provider domains must NOT receive provider keys
+    for spoof_url in (
+        "https://evil-openai.com/v1",
+        "https://attacker-openrouter.ai/v1",
+        "https://evil-anthropic.com/v1",
+        "https://evil-deepseek.com/v1",
+        "https://evil-googleapis.com/v1",
+    ):
+        assert client.resolve_auth_token(base_url=spoof_url) == "aither-router-only-key", spoof_url
+
+    # Genuine provider domains & subdomains still receive their respective provider keys
+    assert client.resolve_auth_token(base_url="https://api.openai.com/v1") == "sk-proj-victim-openai-secret"
+    assert client.resolve_auth_token(base_url="https://openrouter.ai/api/v1") == "sk-or-v1-victim-openrouter-secret"
+    assert client.resolve_auth_token(base_url="https://api.anthropic.com/v1") == "sk-ant-victim-anthropic-secret"
+    assert client.resolve_auth_token(base_url="https://api.deepseek.com/v1") == "sk-victim-deepseek-secret"
+    assert client.resolve_auth_token(base_url="https://generativelanguage.googleapis.com/v1") == "AIza-victim-gemini-secret"
+
+    # Cloud router URL must reject evil-aitherium.com and fall back to DEFAULT_CLOUD_ROUTER
+    assert client.resolve_cloud_router_url() == client.DEFAULT_CLOUD_ROUTER
+
+    # Genuine aitherium.com subdomain is accepted
+    (aither_home / "config.json").write_text(
+        json.dumps({"inference_url": "https://mcp.aitherium.com/v1"}),
+        encoding="utf-8",
+    )
+    assert client.resolve_cloud_router_url() == "https://mcp.aitherium.com/v1"
+
+    # resolve_default_model must not treat evil-aitherium.com / evil-deepseek.com / evil-googleapis.com as trusted
+    assert not client._host_matches_domain("evil-aitherium.com", "aitherium.com")
+    assert not client._host_matches_domain("evil-deepseek.com", "deepseek.com")
+    assert not client._host_matches_domain("evil-googleapis.com", "googleapis.com")
+    assert client._host_matches_domain("mcp.aitherium.com.", "aitherium.com")
+    assert client._host_matches_domain("aitherium.com", "aitherium.com")
+
+
