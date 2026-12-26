@@ -144,7 +144,34 @@ def _match_rm_segment(tokens: list[str], *, cmd_pos_only: bool = False) -> str |
     else:
         candidate_indices = [i for i, tok in enumerate(tokens) if _is_rm_binary(tok)]
 
+    if not candidate_indices:
+        return None
+    last_r = -1
+    last_f = -1
+    last_target = -1
+    for idx_t, tok in enumerate(tokens):
+        clean = _strip_matching_quotes(tok)
+        if clean.startswith("--"):
+            low = clean.lower()
+            if low == "--recursive":
+                last_r = idx_t
+            elif low == "--force":
+                last_f = idx_t
+        elif clean.startswith("-") and len(clean) > 1:
+            flags = clean[1:]
+            if "r" in flags or "R" in flags:
+                last_r = idx_t
+            if "f" in flags:
+                last_f = idx_t
+        if _DESTRUCTIVE_RM_TARGET_RE.fullmatch(clean):
+            last_target = idx_t
+    max_start = min(last_r, last_f, last_target)
+    if max_start <= 0:
+        return None
+
     for i in candidate_indices:
+        if i >= max_start:
+            break
         has_recursive = False
         has_force = False
         end_of_options = False
@@ -192,33 +219,130 @@ def _inspect_shell_text_rm(text: str, *, depth: int = 0, cmd_pos_only: bool = Fa
     return None
 
 
-_JSON_STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
-_JSON_PRIMITIVE_TOKEN = r'(?:"(?:\\.|[^"\\])*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false)'
-_JSON_FLAT_STR_ARRAY_RE = re.compile(
-    r"\[\s*(?:" + _JSON_PRIMITIVE_TOKEN + r"(?:\s*,\s*" + _JSON_PRIMITIVE_TOKEN + r")*)\s*\]"
-)
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_JSON_TOKEN_DELIMS = frozenset(" \t\r\n,]")
 
 
 def _inspect_deep_json_text_rm(text: str) -> str | None:
-    """Fallback destructive-rm scan for JSON strings too deeply nested for json.loads()."""
-    for m in _JSON_FLAT_STR_ARRAY_RE.finditer(text):
-        try:
-            arr = json.loads(m.group(0), parse_int=lambda _s: 0)
-        except (ValueError, RecursionError):
+    """Single-pass O(N) destructive-rm scan for JSON strings too deeply nested for json.loads()."""
+    n = len(text)
+    i = 0
+    in_flat_arr = False
+    expect_val = False
+    arr_tokens: list[str] = []
+
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t", "\r", "\n"):
+            i += 1
             continue
-        if isinstance(arr, list) and arr and all(isinstance(x, (str, int, float, bool)) for x in arr):
-            hit = _match_rm_segment([str(x) for x in arr])
-            if hit:
-                return hit
-    for m in _JSON_STRING_LITERAL_RE.finditer(text):
-        try:
-            decoded = json.loads(m.group(0))
-        except (ValueError, RecursionError):
+        if ch == '"':
+            j = i + 1
+            has_escape = False
+            while j < n:
+                c = text[j]
+                if c == "\\":
+                    has_escape = True
+                    j += 2
+                    continue
+                if c == '"':
+                    break
+                j += 1
+            if j >= n:
+                # Unclosed string literal: stop immediately in O(N) time.
+                break
+            raw_end = j + 1
+            decoded: str | None
+            if has_escape:
+                try:
+                    val = json.loads(text[i:raw_end])
+                    decoded = val if isinstance(val, str) else None
+                except (ValueError, RecursionError):
+                    decoded = None
+            else:
+                decoded = text[i + 1 : j]
+            i = raw_end
+            if decoded is not None:
+                low = decoded.lower()
+                r_pos = low.find("r")
+                if r_pos != -1 and "m" in low[r_pos + 1 :]:
+                    hit = _inspect_shell_text_rm(decoded)
+                    if hit:
+                        return hit
+                if in_flat_arr:
+                    if expect_val:
+                        arr_tokens.append(decoded)
+                        expect_val = False
+                    else:
+                        in_flat_arr = False
+                        arr_tokens.clear()
+            elif in_flat_arr:
+                in_flat_arr = False
+                arr_tokens.clear()
             continue
-        if isinstance(decoded, str):
-            hit = _inspect_shell_text_rm(decoded)
-            if hit:
-                return hit
+        if ch == "[":
+            in_flat_arr = True
+            expect_val = True
+            arr_tokens.clear()
+            i += 1
+            continue
+        if ch == ",":
+            if in_flat_arr:
+                if not expect_val:
+                    expect_val = True
+                else:
+                    in_flat_arr = False
+                    arr_tokens.clear()
+            i += 1
+            continue
+        if ch == "]":
+            if in_flat_arr:
+                if not expect_val and arr_tokens:
+                    hit = _match_rm_segment(arr_tokens)
+                    if hit:
+                        return hit
+                in_flat_arr = False
+                arr_tokens.clear()
+            i += 1
+            continue
+        if in_flat_arr and expect_val:
+            if ch == "t" and text.startswith("true", i) and (i + 4 == n or text[i + 4] in _JSON_TOKEN_DELIMS):
+                arr_tokens.append("True")
+                expect_val = False
+                i += 4
+                continue
+            if ch == "f" and text.startswith("false", i) and (i + 5 == n or text[i + 5] in _JSON_TOKEN_DELIMS):
+                arr_tokens.append("False")
+                expect_val = False
+                i += 5
+                continue
+            if ch == "-" or ("0" <= ch <= "9"):
+                m = _JSON_NUMBER_RE.match(text, i)
+                if m is not None:
+                    end_pos = m.end()
+                    if end_pos == n or text[end_pos] in _JSON_TOKEN_DELIMS:
+                        num_raw = m.group(0)
+                        if "." in num_raw or "e" in num_raw or "E" in num_raw:
+                            try:
+                                num_tok: str | None = str(float(num_raw))
+                            except ValueError:
+                                num_tok = None
+                        else:
+                            # Fast path matching json.loads(..., parse_int=lambda _s: 0).
+                            num_tok = "0"
+                        if num_tok is not None:
+                            arr_tokens.append(num_tok)
+                            expect_val = False
+                            i = end_pos
+                            continue
+                    in_flat_arr = False
+                    arr_tokens.clear()
+                    i = end_pos
+                    continue
+        if in_flat_arr:
+            in_flat_arr = False
+            arr_tokens.clear()
+        i += 1
     return None
 
 

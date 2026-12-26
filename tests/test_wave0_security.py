@@ -1849,3 +1849,316 @@ def test_t5_r6_01_shield_deep_json_mixed_primitive_array_blocked() -> None:
         verdict = shield.guard_tool_call("bash", payload)
         assert verdict.safe is False and verdict.verdict == "block"
         assert any(m["rule_id"] == "OCS-TOOL-001" for m in verdict.matches)
+
+
+def test_t5_r6b_01_yaml_desync_immune_b1_to_b5_live_git_and_dual_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T5-R6b-01: B1..B5 plain-scalar/flow/anchor/tag desyncs & wf_leak must be caught in live-git --diff, full scan, hybrid CSafeLoader, and pure-stdlib modes."""
+    import sys
+
+    import opencopilot.guard as guard_mod
+
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    tail_head = (
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          ref: ${{ github.event.pull_request.head.sha }}\n"
+    )
+    dir_a_cont = (
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        '          ref: "${{ github.event.pull_request.\\\n'
+        '            head.sha }}"\n'
+    )
+
+    vectors: list[tuple[str, str | None, str, set[str], set[str] | None]] = [
+        ("b1_comma_dq", None, 'name: Build, "CI\non:\n  "pull_request\\x5ftarget":\n' + tail_head, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("b1b_comma_sq_dir_a", base_prt, base_prt + "      - run: echo ok,'hi\n" + dir_a_cont, {"OCG-CI-005"}, {9, 10, 11, 12, 13}),
+        ("b2_lbrack_dq", None, 'name: ci["v1\non:\n  "pull_request\\x5ftarget":\n' + tail_head, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("b2b_lbrace_dq", None, 'name: ci{"v1\non:\n  "pull_request\\x5ftarget":\n' + tail_head, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("b2c_run_lbrack_dir_a", base_prt, base_prt + "      - run: test ['a\n" + dir_a_cont, {"OCG-CI-005"}, {9, 10, 11, 12, 13}),
+        ("b2_wf_leak", None, 'name: ci[1\nrun_note: |\n  "\non:\n  "pull_request\\x5ftarget":\n' + tail_head, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("b3_flow_ml_dq", None, 'env: { NOTE: hello\n  "world }\non:\n  "pull_request\\x5ftarget":\n' + tail_head, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("b3b_flow_ml_sq_dir_a", base_prt, base_prt + "      - env: { NOTE: hello\n          'world }\n" + dir_a_cont, {"OCG-CI-005"}, {9, 10, 11, 12, 13, 14}),
+        ("b4_flow_colon_dq", None, 'env: { URL: http:"x }\non:\n  "pull_request\\x5ftarget":\n' + tail_head, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("b4b_flow_colon_sq_dir_a", base_prt, base_prt + "      - env: { URL: http:'x }\n" + dir_a_cont, {"OCG-CI-005"}, {9, 10, 11, 12, 13}),
+        ("b5_anchor_block_dir_a", base_prt, base_prt + "      - &a run: |\n         '\n" + dir_a_cont, {"OCG-CI-005"}, {9, 10, 11, 12, 13, 14}),
+        ("b5b_tag_block_dir_a", base_prt, base_prt + "      - !!str run: |\n         '\n" + dir_a_cont, {"OCG-CI-005"}, {9, 10, 11, 12, 13, 14}),
+    ]
+
+    # Dual-mode unit verification: default hybrid (CSafeLoader) AND forced pure-stdlib
+    orig_loader = guard_mod._get_yaml_csafeloader
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, _base, wf, req_rules, allowed in vectors:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            if mode_name == "stdlib_only":
+                s_norm, s_lines = guard_mod._normalize_yaml_workflow_stdlib(wf)
+                assert s_norm == norm and s_lines == norm_lines
+            got_diff = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+            got_full = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, None)}
+            assert req_rules.issubset(got_diff), f"{mode_name}/{name} diff: got={got_diff} need={req_rules}"
+            assert req_rules.issubset(got_full), f"{mode_name}/{name} full: got={got_full} need={req_rules}"
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git --diff HEAD~1...HEAD and full scan on representative B1..B5 + wf_leak vectors
+    live_subset = ("b1_comma_dq", "b1b_comma_sq_dir_a", "b2_lbrack_dq", "b2_wf_leak", "b3_flow_ml_dq", "b4_flow_colon_dq", "b5_anchor_block_dir_a", "b5b_tag_block_dir_a")
+    for name, base_wf, pr_wf, req_rules, _allowed in vectors:
+        if name not in live_subset:
+            continue
+        repo = tmp_path / f"repo_t5_r6b_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf if base_wf is not None else "name: CI\non:\n  push:\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        p_diff = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        p_full = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        d_rules = {f["rule_id"] for f in json.loads(p_diff.stdout).get("findings", [])}
+        f_rules = {f["rule_id"] for f in json.loads(p_full.stdout).get("findings", [])}
+        assert p_diff.returncode == 1 and req_rules.issubset(d_rules), f"live {name} diff: rc={p_diff.returncode} rules={d_rules}"
+        assert p_full.returncode == 1 and req_rules.issubset(f_rules), f"live {name} full: rc={p_full.returncode} rules={f_rules}"
+
+
+def test_t5_r6c_01_yaml_edge_matrix_bom_v12_multiline_non_bridging_and_dos_dual_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T5-R6c-01: Verify BOM, YAML 1.2 tabs, malformed YAML, multiline run:| diff accuracy, multiline quoted #, non-bridging, anti-DoS, SafeLoader refusal, and zero comment FPs in both hybrid & pure-stdlib modes."""
+    import sys
+    import time
+    import types
+
+    import opencopilot.guard as guard_mod
+
+    # Pure-Python SafeLoader (no CSafeLoader) MUST be refused to prevent quadratic deep-bracket DoS.
+    fake_yaml = types.SimpleNamespace(SafeLoader=object)
+    monkeypatch.setitem(sys.modules, "yaml", fake_yaml)
+    assert guard_mod._get_yaml_csafeloader() is None
+    monkeypatch.undo()
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    tail_head = (
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          ref: ${{ github.event.pull_request.head.sha }}\n"
+    )
+
+    matrix: list[tuple[str, str, set[int] | None, set[str], tuple[str, int] | None]] = [
+        ("bom_prt_exact_line", '\ufeffname: CI\non:\n  "pull_request\\x5ftarget":\n' + tail_head, {3}, {"OCG-CI-001", "OCG-CI-005"}, ("OCG-CI-001", 3)),
+        ("yaml12_dash_tab", 'name: CI\non:\n  "pull_request\\x5ftarget":\njobs:\n  b:\n    steps:\n      -\trun: echo ${{ github.event.pull_request.head.sha }}\n', None, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("yaml12_plain_tab", 'name: hello\n\tworld\non:\n  "pull_request\\x5ftarget":\n' + tail_head, None, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("yaml12_flow_json_key", '{"on":{"pull_request\\x5ftarget":{}},"ref":"${{ github.event.pull_request.head.sha }}"}\n', None, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("malformed_unclosed_quote", 'name: "unclosed\non:\n  "pull_request\\x5ftarget":\n' + tail_head, None, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("malformed_unclosed_bs_key_boundary", 'name: "unclosed\\\non:\n  "pull_request\\x5ftarget":\n' + tail_head, None, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("malformed_bad_lbrack", 'bad: [\non:\n  "pull_request\\x5ftarget":\n' + tail_head, None, {"OCG-CI-001", "OCG-CI-005"}, None),
+        ("multiline_run_exact_line", base_prt + "      - run: |\n          echo 1\n          echo 2\n          echo 3\n          echo ${{ github.event.pull_request.head.sha }}\n", {13}, {"OCG-CI-005"}, ("OCG-CI-005", 13)),
+        ("multiline_run_untouched", base_prt + "      - run: |\n          echo ${{ github.event.pull_request.head.sha }}\n          echo 2\n          echo benign_new\n", {12}, set(), None),
+        ("multiline_dq_hash", base_prt + '      - uses: actions/checkout@v4\n        with:\n          ref: "hello\n            # ${{ github.event.pull_request.head.sha }}\n            world"\n', {12}, {"OCG-CI-005"}, ("OCG-CI-005", 12)),
+        ("multiline_sq_hash", base_prt + "      - uses: actions/checkout@v4\n        with:\n          ref: 'hello\n            # ${{ github.event.pull_request.head.sha }}\n            world'\n", {12}, {"OCG-CI-005"}, ("OCG-CI-005", 12)),
+        ("multiline_closing_comma_hash", base_prt + '      - env: [\n          "hello\n            world", "a # ${{ github.event.pull_request.head.sha }}"\n        ]\n', {11}, {"OCG-CI-005"}, ("OCG-CI-005", 11)),
+        ("multiline_dq_cont_line2_only", base_prt + '      - uses: actions/checkout@v4\n        with:\n          ref: "${{ github.event.pull_request.\\\n            head.sha }}"\n', {12}, {"OCG-CI-005"}, ("OCG-CI-005", 12)),
+        ("adj_keys_no_bridge", "on: pull_request_target\na: github.event.pull_request\nb: .head\n", {2, 3}, set(), None),
+        ("adj_seq_no_bridge", "on: pull_request_target\nitems:\n  - github.event.pull_request\n  - .head\n", {3, 4}, set(), None),
+        ("adj_dot_key_no_bridge", "on: pull_request_target\na: github.event.pull_request\n.head: 1\n", {2, 3}, set(), None),
+        ("neg_apostrophe_comment", "name: Check 'em out # don't use pull_request_target\non: push\n", None, set(), None),
+        ("neg_inline_comment", "on: push # not pull_request_target\n", None, set(), None),
+        ("neg_block_header_comment", "on: push\nsteps:\n  - run: | # not pull_request_target or github.event.pull_request.head\n      echo hi\n", None, set(), None),
+        ("neg_after_quoted", 'name: "a" # not "pull_request_target"\n', None, set(), None),
+        ("neg_after_multiline_q", 'name: "hello\n  world" # pull_request_target\n', None, set(), None),
+        ("neg_plain_b1_safe", 'name: Build, "CI\non: push\n', None, set(), None),
+        ("neg_plain_b2_safe", "name: ci[1\non: push\n", None, set(), None),
+        ("neg_plain_b4_safe", 'env: { URL: http:"x }\non: push\n', None, set(), None),
+    ]
+
+    billion_laughs = (
+        "a: &a [1, 1]\n"
+        + "\n".join(f"a{i}: &a{i} [*a{i - 1 if i > 1 else ''}, *a{i - 1 if i > 1 else ''}]" for i in range(1, 50))
+        + '\non:\n  "pull_request\\x5ftarget":\n'
+        + tail_head
+    )
+    deep_10k_brackets = "[" * 10000 + '"pull_request\\x5ftarget"' + "]" * 10000 + "\n"
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, wf, allowed, exp_rules, exact_ln in matrix:
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            fs = guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)
+            got_rules = {f.rule_id for f in fs}
+            assert got_rules == exp_rules, f"{mode_name}/{name}: got={got_rules} exp={exp_rules}"
+            if exact_ln is not None:
+                rid, want_ln = exact_ln
+                got_lns = [f.line for f in fs if f.rule_id == rid]
+                assert want_ln in got_lns, f"{mode_name}/{name}: {rid} lines={got_lns} want={want_ln}"
+
+        t0 = time.perf_counter()
+        bl_rules = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", billion_laughs, None)}
+        dt_bl = time.perf_counter() - t0
+        assert {"OCG-CI-001", "OCG-CI-005"}.issubset(bl_rules) and dt_bl < 0.5, f"{mode_name} billion_laughs: {bl_rules} {dt_bl:.4f}s"
+
+        t0 = time.perf_counter()
+        db_rules = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", deep_10k_brackets, None)}
+        dt_db = time.perf_counter() - t0
+        assert "OCG-CI-001" in db_rules and dt_db < 0.5, f"{mode_name} deep_10k: {db_rules} {dt_db:.4f}s"
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Live-git check for comment-only negative controls (rc=0, []) and multiline run: | exact line
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    repo = tmp_path / "repo_t5_r6c_live"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+    wf_dir = repo / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "safe.yml").write_text("name: CI\non: push\n", encoding="utf-8")
+    (wf_dir / "runblock.yml").write_text(
+        base_prt + "      - run: |\n          echo 1\n          echo 2\n          echo 3\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+    (wf_dir / "safe.yml").write_text(
+        "name: Check 'em out # don't use pull_request_target\n"
+        "on: push # not pull_request_target\n"
+        "a: github.event.pull_request\n"
+        "b: .head\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "safe_comments"], check=True)
+    p_safe = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_safe.returncode == 0 and json.loads(p_safe.stdout).get("findings", []) == [], f"safe neg fp: {p_safe.stdout}"
+
+    (wf_dir / "runblock.yml").write_text(
+        base_prt
+        + "      - run: |\n"
+        + "          echo 1\n"
+        + "          echo 2\n"
+        + "          echo 3\n"
+        + "          echo ${{ github.event.pull_request.head.sha }}\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "runblock_line13"], check=True)
+    p_rb = subprocess.run(
+        [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    rb_findings = json.loads(p_rb.stdout).get("findings", [])
+    assert p_rb.returncode == 1
+    assert any(f["rule_id"] == "OCG-CI-005" and f["line"] == 13 for f in rb_findings), f"runblock exact line: {rb_findings}"
+
+
+def test_t5_r6c_02_shield_linear_deep_json_and_rm_segment_anti_redos() -> None:
+    """T5-R6c-02: Single-pass O(N) deep-JSON scanner and _match_rm_segment must resist ReDoS while blocking real payloads."""
+    import time
+
+    from opencopilot import shield
+
+    unclosed_esc = '["' + r'\"' * 25000 + "x"
+    t0 = time.perf_counter()
+    res_unclosed = shield._inspect_deep_json_text_rm(unclosed_esc)
+    dt_unclosed = time.perf_counter() - t0
+    assert res_unclosed is None and dt_unclosed < 0.25, f"unclosed_esc: res={res_unclosed!r} dt={dt_unclosed:.4f}s"
+
+    esc_then_rm = '["' + r'\"' * 25000 + '", "rm -rf /"]'
+    t0 = time.perf_counter()
+    res_block = shield._inspect_deep_json_text_rm(esc_then_rm)
+    dt_block = time.perf_counter() - t0
+    assert res_block is not None and dt_block < 0.25, f"esc_then_rm: res={res_block!r} dt={dt_block:.4f}s"
+    verdict = shield.guard_tool_call("bash", "[" * 10000 + esc_then_rm + "]" * 10000)
+    assert verdict.safe is False and verdict.verdict == "block"
+    assert any(m["rule_id"] == "OCS-TOOL-001" for m in verdict.matches)
+
+    for label, toks in (
+        ("rm_10k", ["rm"] * 10000),
+        ("rm_10k_r_only", ["rm"] * 10000 + ["-r", "/"]),
+        ("rm_10k_safe_target", ["rm"] * 10000 + ["-rf", "safe_dir"]),
+    ):
+        t0 = time.perf_counter()
+        res_rm = shield._match_rm_segment(toks)
+        dt_rm = time.perf_counter() - t0
+        assert res_rm is None and dt_rm < 0.25, f"{label}: res={res_rm!r} dt={dt_rm:.4f}s"
+
+    # Malformed token delimiter boundaries and null must not misparse as valid flat arrays.
+    for benign in (
+        "[" * 10000 + '"rm", "-rf", "/", true1' + "]" * 10000,
+        "[" * 10000 + '"rm", "-rf", "/", 1x' + "]" * 10000,
+        "[" * 10000 + '"rm", "-rf", "/", null' + "]" * 10000,
+    ):
+        assert shield._inspect_deep_json_text_rm(benign) is None
+
+    # Escaped/shell-quoted destructive rm inside deeply nested JSON must still block.
+    for malicious in (
+        "[" * 10000 + '"r\\"\\"m -rf /"' + "]" * 10000,
+        "[" * 10000 + '"\\u0072m", "-rf", "/"' + "]" * 10000,
+        "[" * 10000 + '"rm", "-rf", "/", -1.5e2, false' + "]" * 10000,
+    ):
+        assert shield._inspect_deep_json_text_rm(malicious) is not None
+
