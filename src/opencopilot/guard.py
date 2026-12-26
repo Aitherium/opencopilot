@@ -658,10 +658,12 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
     flow_in_value: list[bool] = []
     pending_parent_indent: int | None = None
     line_key_col: int | None = None
+    block_val_on_line = False
     prev_was_json_like = False
     at_doc_start = True
     no_close_until: dict[str, int] = {'"': -1, "'": -1}
     amp_non_quote_until = -1
+    blk_amp_non_block_until = -1
 
     eol_search = _YAML_EOL_RE.search
     flow_plain_search = _YAML_FLOW_PLAIN_STOP_RE.search
@@ -693,6 +695,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             at_line_indent = True
             if flow_depth == 0:
                 line_key_col = None
+                block_val_on_line = False
             continue
         if ch in _YAML_LINE_BREAKS:
             i, lf_line = _advance_yaml_linebreak(text, i, lf_line)
@@ -700,6 +703,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             at_line_indent = True
             if flow_depth == 0:
                 line_key_col = None
+                block_val_on_line = False
             continue
 
         # Horizontal whitespace in EXPECT_TOKEN
@@ -722,6 +726,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             flow_in_value.clear()
             pending_parent_indent = None
             line_key_col = None
+            block_val_on_line = False
             prev_was_json_like = False
             at_doc_start = True
             continue
@@ -753,6 +758,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 line_key_col = col
             flow_depth += 1
             flow_in_value.append(False)
+            block_val_on_line = False
             prev_was_json_like = False
             at_doc_start = False
             i += 1
@@ -767,6 +773,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             at_doc_start = False
             if flow_depth == 0:
                 pending_parent_indent = None
+                block_val_on_line = False
             i += 1
             continue
 
@@ -785,6 +792,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
         ):
             pending_parent_indent = col
             line_key_col = None
+            block_val_on_line = False
             prev_was_json_like = False
             at_doc_start = False
             i += 1
@@ -800,6 +808,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if flow_depth == 0:
                 pending_parent_indent = col
                 line_key_col = None
+                block_val_on_line = False
             elif flow_in_value:
                 flow_in_value[-1] = False
             prev_was_json_like = flow_depth > 0
@@ -818,6 +827,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if flow_depth == 0:
                 pending_parent_indent = line_key_col if line_key_col is not None else col
                 line_key_col = None
+                block_val_on_line = True
             elif flow_in_value:
                 flow_in_value[-1] = True
             prev_was_json_like = flow_depth > 0
@@ -827,22 +837,73 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
         # Node properties: &anchor, *alias, !tag / !<verbatim>
         if ch == "&":
-            if flow_depth == 0 and line_key_col is None:
+            if flow_depth == 0 and line_key_col is None and not block_val_on_line:
                 line_key_col = col
             k = i + 1
             first_colon = -1
             in_flow_val = bool(flow_in_value and flow_in_value[-1])
             while k < n and text[k] not in _YAML_NODE_PROP_STOPS:
                 if text[k] == ":":
-                    if (
-                        (flow_depth > 0 and not in_flow_val and k < amp_non_quote_until)
+                    if flow_depth == 0:
+                        if not block_val_on_line and (
+                            k + 1 == n
+                            or text[k + 1] in (" ", "\t")
+                            or text[k + 1] in _YAML_LINE_BREAKS
+                        ):
+                            if pending_parent_indent is not None and k >= blk_amp_non_block_until:
+                                b_pos = k + 1
+                                b_line_start = line_start
+                                b_crossed_nl = False
+                                b_saw_tag = False
+                                while b_pos < n:
+                                    bc = text[b_pos]
+                                    if bc in (" ", "\t"):
+                                        b_pos += 1
+                                        continue
+                                    if bc in _YAML_LINE_BREAKS:
+                                        b_pos, _ = _advance_yaml_linebreak(text, b_pos, 1)
+                                        b_line_start = b_pos
+                                        b_crossed_nl = True
+                                        continue
+                                    if bc == "#":
+                                        m = eol_search(text, b_pos + 1)
+                                        b_pos = n if m is None else m.start()
+                                        continue
+                                    if bc == "!" and not b_saw_tag:
+                                        b_saw_tag = True
+                                        if b_pos + 1 < n and text[b_pos + 1] == "<":
+                                            b_pos += 2
+                                            while (
+                                                b_pos < n
+                                                and text[b_pos] != ">"
+                                                and text[b_pos] not in _YAML_LINE_BREAKS
+                                            ):
+                                                b_pos += 1
+                                            if b_pos < n and text[b_pos] == ">":
+                                                b_pos += 1
+                                        else:
+                                            b_pos += 1
+                                            while b_pos < n and text[b_pos] not in _YAML_NODE_PROP_STOPS:
+                                                b_pos += 1
+                                        continue
+                                    break
+                                if (
+                                    b_pos < n
+                                    and text[b_pos] in ("|", ">")
+                                    and (not b_crossed_nl or b_pos - b_line_start >= pending_parent_indent)
+                                    and _parse_yaml_block_header(text, b_pos) is not None
+                                ):
+                                    k += 1
+                                    continue
+                                blk_amp_non_block_until = max(blk_amp_non_block_until, b_pos)
+                            break
+                    elif (
+                        (not in_flow_val and k < amp_non_quote_until)
                         or k + 1 == n
                         or text[k + 1] in (" ", "\t")
                         or text[k + 1] in _YAML_LINE_BREAKS
-                        or (
-                            flow_depth > 0
-                            and (text[k + 1] in _YAML_FLOW_INDICATORS or text[k + 1] in ('"', "'"))
-                        )
+                        or text[k + 1] in _YAML_FLOW_INDICATORS
+                        or text[k + 1] in ('"', "'")
                     ):
                         if first_colon >= 0:
                             suffix = text[first_colon + 1 : k]
@@ -853,7 +914,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                                 append_ch(suffix)
                                 extend_ln([lf_line] * len(suffix))
                         break
-                    if flow_depth > 0 and not in_flow_val and first_colon < 0:
+                    elif not in_flow_val and first_colon < 0:
                         first_colon = k
                 k += 1
             else:
@@ -913,6 +974,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 k += 1
             if flow_depth == 0:
                 pending_parent_indent = None
+                block_val_on_line = False
             prev_was_json_like = flow_depth > 0
             at_doc_start = False
             i = k
@@ -1019,6 +1081,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
                 pending_parent_indent = None
                 line_key_col = None
+                block_val_on_line = False
                 prev_was_json_like = False
                 at_doc_start = False
                 at_line_indent = True
@@ -1055,6 +1118,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
                 i = close_pos + 1
                 if flow_depth == 0:
                     pending_parent_indent = None
+                    block_val_on_line = False
                 prev_was_json_like = True
                 at_doc_start = False
                 continue
@@ -1093,6 +1157,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             i = k
             if flow_depth == 0:
                 pending_parent_indent = None
+                block_val_on_line = False
             prev_was_json_like = False
             at_doc_start = False
             continue
@@ -1294,6 +1359,7 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
             if not continued:
                 break
 
+        block_val_on_line = False
         prev_was_json_like = False
         at_doc_start = False
         if not terminated_by_colon:
@@ -1334,7 +1400,6 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
                 if event_count > _YAML_MAX_PARSE_EVENTS:
                     return None
             prev_tok: Any = None
-            src_len = len(src)
             for tok in yaml_mod.scan(src, Loader=csafe_loader):
                 tok_count += 1
                 if tok_count > _YAML_MAX_PARSE_EVENTS:
@@ -1342,15 +1407,7 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
                 if (
                     isinstance(prev_tok, yaml_mod.AnchorToken)
                     and prev_tok.end_mark.index == tok.start_mark.index
-                    and (
-                        isinstance(tok, (yaml_mod.ScalarToken, yaml_mod.KeyToken))
-                        or (
-                            isinstance(tok, yaml_mod.ValueToken)
-                            and tok.end_mark.index < src_len
-                            and src[tok.end_mark.index] not in _YAML_NODE_PROP_STOPS
-                            and src[tok.end_mark.index] not in ('"', "'")
-                        )
-                    )
+                    and isinstance(tok, (yaml_mod.ScalarToken, yaml_mod.KeyToken, yaml_mod.ValueToken))
                 ):
                     return None
                 if isinstance(tok, yaml_mod.ScalarToken):
