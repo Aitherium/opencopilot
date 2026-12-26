@@ -3711,3 +3711,174 @@ def test_guard_t5_r6h_01_03_flow_value_context_dual_sound_anchor_and_flow_questi
         if exact_ln is not None:
             assert any((f["rule_id"], f["line"]) == exact_ln for f in findings), f"live {name}: exact_ln={exact_ln} findings={findings}"
 
+
+def test_guard_t5_r6i_layer1_csafeloader_parser_grammar_parity_and_dos_safety(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T5-R6i: Layer 1 CSafeLoader yaml.parse() grammar check closes pure YAML 1.2 H1_* parity gap without breaking T5-R6c-03 or DoS bounds."""
+    import sys
+    import time
+
+    import opencopilot.guard as guard_mod
+
+    orig_loader = guard_mod._get_yaml_csafeloader
+    has_csafe = orig_loader() is not None
+
+    base_prt = (
+        "name: Base\n"
+        "on:\n"
+        "  pull_request_target:\n"
+        "jobs:\n"
+        "  b:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - run: echo ok\n"
+    )
+    base_clean = "name: CI\non: push\n"
+
+    # All 5 pure YAML 1.2 H1_* cases WITHOUT '-\\t' (previously accepted by yaml.scan() alone)
+    pure_v12_h1_cases: list[tuple[str, str, set[int], set[str]]] = [
+        (
+            "h1_nl_dq_std",
+            base_prt + '      - {run: &a:b\n "echo\n # ${{ github.event.pull_request.head.sha }}"}\n',
+            {9, 10, 11},
+            {"OCG-CI-005"},
+        ),
+        (
+            "h1_nl_sq_std",
+            base_prt + "      - {run: &a:b\n 'echo\n # ${{ github.event.pull_request.head.sha }}'}\n",
+            {9, 10, 11},
+            {"OCG-CI-005"},
+        ),
+        (
+            "h1_tag_dq_std",
+            base_prt + '      - {run: &a:b !!str "echo\n # ${{ github.event.pull_request.head.sha }}"}\n',
+            {9, 10},
+            {"OCG-CI-005"},
+        ),
+        (
+            "h1_vtag_dq_std",
+            base_prt + '      - {run: &a:b !<tag:yaml.org,2002:str> "echo\n # ${{ github.event.pull_request.head.sha }}"}\n',
+            {9, 10},
+            {"OCG-CI-005"},
+        ),
+        (
+            "h1_tag_sq_std",
+            base_prt + "      - {run: &a:b !!str 'echo\n # ${{ github.event.pull_request.head.sha }}'}\n",
+            {9, 10},
+            {"OCG-CI-005"},
+        ),
+    ]
+
+    # Benign pure YAML 1.2 companion (no '-\t')
+    h1_benign_std = (
+        "name: CI\n"
+        "on: push\n"
+        "jobs:\n"
+        "  b:\n"
+        "    steps:\n"
+        '      - {name: &a:pull_request_target "safe"}\n'
+    )
+
+    # T5-R6c-03 benign anchor/tag comment isolation cases (must remain zero-FP in HYBRID_CSAFE)
+    r6c_03_benign_cases: list[tuple[str, str]] = [
+        (
+            "fp1_anchor_ml_dq",
+            "name:\n  &a # pull_request_target\n  \"safe\n  value\"\non: push\n",
+        ),
+        (
+            "fp2_tag_block",
+            "name:\n  !!str\n  # pull_request_target\n  |\n  safe line 1\n  safe line 2\non: push\n",
+        ),
+        (
+            "fp3_anchor_ml_plain",
+            "name:\n  &a # pull_request_target\n  safe\n  value\non: push\n",
+        ),
+    ]
+
+    for mode_name, loader_fn in (("hybrid", orig_loader), ("stdlib_only", lambda: None)):
+        monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", loader_fn)
+        for name, wf, allowed, exp_rules in pure_v12_h1_cases:
+            if mode_name == "hybrid" and has_csafe:
+                # Layer 1 must reject invalid YAML 1.1 parser grammar and hand off to Layer 2
+                assert guard_mod._normalize_yaml_workflow_csafeloader(wf) is None, f"{name}: expected Layer 1 fallback"
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            got = {f.rule_id for f in guard_mod._scan_workflow(".github/workflows/ci.yml", wf, allowed)}
+            assert got == exp_rules, f"{mode_name}/{name}: got={got} exp={exp_rules}"
+
+        assert guard_mod._scan_workflow(".github/workflows/ci.yml", h1_benign_std, None) == [], f"{mode_name}/h1_benign_std FP"
+
+        for name, wf in r6c_03_benign_cases:
+            if mode_name == "hybrid" and has_csafe:
+                # Valid YAML 1.1 with anchor/tag comments must still be served directly by Layer 1
+                assert guard_mod._normalize_yaml_workflow_csafeloader(wf) is not None, f"{name}: expected Layer 1 hit"
+            norm, norm_lines = guard_mod._normalize_yaml_workflow(wf)
+            assert len(norm) == len(norm_lines), f"{mode_name}/{name}: len mismatch"
+            assert guard_mod._scan_workflow(".github/workflows/ci.yml", wf, None) == [], f"{mode_name}/{name} FP"
+
+    monkeypatch.setattr(guard_mod, "_get_yaml_csafeloader", orig_loader)
+
+    # Anti-DoS safety in HYBRID_CSAFE: deep nesting, alias bomb, and k=8000 single-line arrays
+    alias_lines = ["a0: &a0 [1, 1, 1, 1, 1, 1, 1, 1, 1, 1]"]
+    for idx in range(1, 35):
+        alias_lines.append(f"a{idx}: &a{idx} [*a{idx - 1}, *a{idx - 1}, *a{idx - 1}, *a{idx - 1}, *a{idx - 1}]")
+    alias_bomb = "\n".join(alias_lines) + "\n"
+
+    dos_cases: list[tuple[str, str, float]] = [
+        ("deep_sq_3k", "[" * 3_000 + "]" * 3_000, 0.5),
+        ("deep_br_3k", "{" * 3_000 + "}" * 3_000, 0.5),
+        ("deep_sq_5k", "[" * 5_000 + "]" * 5_000, 0.5),
+        ("deep_br_5k", "{" * 5_000 + "}" * 5_000, 0.5),
+        ("alias_bomb_35", alias_bomb, 0.25),
+        ("r6f_array_8k", "[" + ",".join(['"a"'] * 8_000) + "]\n", 0.5),
+        ("amp_repeat_8k", "[" + "&a:" * 8_000 + "x]\n", 0.5),
+    ]
+    for label, payload, budget_s in dos_cases:
+        t0 = time.perf_counter()
+        norm_d, lines_d = guard_mod._normalize_yaml_workflow(payload)
+        dt_d = time.perf_counter() - t0
+        assert len(norm_d) == len(lines_d), f"hybrid/{label}: len mismatch"
+        assert dt_d < budget_s, f"hybrid/{label}: took {dt_d:.4f}s (budget < {budget_s}s)"
+
+    # Live-git --diff HEAD~1...HEAD verification in default HYBRID_CSAFE runtime for all 5 pure YAML 1.2 H1_* cases
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "src"))
+    live_h1_cases: list[tuple[str, str, str, int, set[str]]] = [
+        (name, base_prt, wf, 1, exp_rules) for name, wf, _allowed, exp_rules in pure_v12_h1_cases
+    ] + [
+        ("h1_benign_std", base_clean, h1_benign_std, 0, set()),
+        ("fp1_anchor_ml_dq", base_clean, r6c_03_benign_cases[0][1], 0, set()),
+        ("fp2_tag_block", base_clean, r6c_03_benign_cases[1][1], 0, set()),
+        ("fp3_anchor_ml_plain", base_clean, r6c_03_benign_cases[2][1], 0, set()),
+    ]
+    for name, base_wf, pr_wf, exp_rc, exp_rules in live_h1_cases:
+        repo = tmp_path / f"repo_t5_r6i_{name}"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "sec@example.com"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Sec"], check=True)
+        wf_dir = repo / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        wf_path = wf_dir / "ci.yml"
+        wf_path.write_text(base_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+
+        wf_path.write_text(pr_wf, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "pr"], check=True)
+
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "opencopilot.cli", "guard", str(repo), "--diff", "HEAD~1...HEAD", "--format", "json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        findings = json.loads(proc.stdout).get("findings", [])
+        got_rules = {f["rule_id"] for f in findings}
+        assert proc.returncode == exp_rc, f"live {name}: rc={proc.returncode} exp={exp_rc} out={proc.stdout}"
+        assert got_rules == exp_rules, f"live {name}: rules={got_rules} exp={exp_rules}"
+
+

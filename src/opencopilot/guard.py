@@ -1304,12 +1304,14 @@ def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
 
 
 def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | None:
-    """Primary Layer 1 YAML normalizer using optional LibYAML ``CSafeLoader`` ``yaml.scan()``.
+    """Primary Layer 1 YAML normalizer using optional LibYAML ``CSafeLoader``.
 
-    Uses ``ScalarToken`` marks (which start strictly at the scalar token itself,
-    never at preceding ``&anchor``/``!!tag`` properties or intervening comments).
-    Returns ``None`` if ``CSafeLoader`` is unavailable or scanning fails/exceeds
-    the token budget so ``_normalize_yaml_workflow`` falls back cleanly to the
+    Validates YAML 1.1 parser grammar via ``yaml.parse()`` (C-speed event stream
+    without alias expansion) and extracts ``ScalarToken`` marks via ``yaml.scan()``
+    (which start strictly at the scalar token itself, never at preceding
+    ``&anchor``/``!!tag`` properties or intervening comments). Returns ``None``
+    if ``CSafeLoader`` is unavailable or parsing/scanning fails or exceeds the
+    event/token budget so ``_normalize_yaml_workflow`` falls back cleanly to the
     desync-immune stdlib normalizer.
     """
     yaml_pair = _get_yaml_csafeloader()
@@ -1324,15 +1326,20 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
 
     def _scan_scalar_tokens(src: str) -> list[Any] | None:
         scalars: list[Any] = []
+        event_count = 0
         tok_count = 0
         try:
+            for _ in yaml_mod.parse(src, Loader=csafe_loader):
+                event_count += 1
+                if event_count > _YAML_MAX_PARSE_EVENTS:
+                    return None
             for tok in yaml_mod.scan(src, Loader=csafe_loader):
                 tok_count += 1
                 if tok_count > _YAML_MAX_PARSE_EVENTS:
                     return None
                 if isinstance(tok, yaml_mod.ScalarToken):
                     scalars.append(tok)
-        except (yaml_mod.YAMLError, RecursionError):
+        except (yaml_mod.YAMLError, RecursionError, MemoryError):
             return None
         return scalars
 
