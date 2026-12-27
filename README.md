@@ -35,11 +35,11 @@ Because LLMs are probabilistic, every workflow enforces mechanical containment o
 > **Package-name warning (PyPI & npm collision):** Do **NOT** run `pip install opencopilot` (that installs an unrelated 2023 Incorta package) or `npm i opencopilot` (unrelated empty package). Always install **`openaw-copilot`** from PyPI (the CLI binary installed on `PATH` is `opencopilot`).
 
 ```bash
-pip install openaw-copilot  # v0.4.1 (LicenseRef-MITNC-1.0; see LICENSE)
+pip install openaw-copilot  # v0.4.2 (LicenseRef-MITNC-1.0; see LICENSE)
 # or isolated CLI install via uv:
 uv tool install openaw-copilot
 # or directly from GitHub:
-pip install "git+https://github.com/Aitherium/opencopilot.git@v0.4.1"
+pip install "git+https://github.com/Aitherium/opencopilot.git@v0.4.2"
 ```
 
 > **Offline / no-account use:** `opencopilot guard`, `opencopilot shield`, `opencopilot init`, and `opencopilot bricks status` run 100% locally with zero external dependencies and require no Aitherium account or cloud upload.
@@ -53,7 +53,7 @@ Drop-in GitHub Action (uploads native SARIF 2.1.0 to GitHub Code Scanning, posts
   with:
     fetch-depth: 0
 
-- uses: Aitherium/opencopilot@v0.4.1
+- uses: Aitherium/opencopilot@v0.4.2
   with:
     mode: diff
     fail-on: high
