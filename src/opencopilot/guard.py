@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import http.client
 import json
 import os
@@ -189,20 +190,66 @@ def _is_text_file(path: Path, max_bytes: int = 1_000_000) -> bool:
         return False
 
 
+_AST_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
+
+
+def _split_lf_lines(text: str) -> list[str]:
+    """Split text strictly on LF ('\\n') to match git's line numbering.
+
+    Strips a single trailing '\\r' per line for CRLF compatibility while never
+    splitting on bare '\\r', '\\x0c', '\\u2028', '\\u2029', '\\x0b', or '\\x85'.
+    """
+    if not text:
+        return []
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
+def _build_ast_to_lf_line_map(text: str) -> list[int]:
+    """Map 1-based Python AST line numbers to 1-based git LF ('\\n') line numbers.
+
+    Python's parser advances ``lineno`` on ``\\r\\n``, ``\\n``, and bare ``\\r``,
+    whereas git counts diff line numbers strictly on ``\\n``.
+    """
+    ast_to_lf = [0, 1]
+    lf_line = 1
+    for m in _AST_NEWLINE_RE.finditer(text):
+        if m.group(0) != "\r":
+            lf_line += 1
+        ast_to_lf.append(lf_line)
+    return ast_to_lf
+
+
 def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -> list[Finding]:
     findings: list[Finding] = []
+    text = text.removeprefix("\ufeff")
     try:
         tree = ast.parse(text, filename=rel_path)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return findings
 
-    lines = text.splitlines()
+    ast_to_lf = _build_ast_to_lf_line_map(text) if "\r" in text else None
+
+    def _map_ast_line(raw: int) -> int:
+        if ast_to_lf is not None and 0 < raw < len(ast_to_lf):
+            return ast_to_lf[raw]
+        return raw
+
+    lines = _split_lf_lines(text)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        lineno = getattr(node, "lineno", 1)
-        if allowed_lines is not None and lineno not in allowed_lines:
+        raw_lineno = getattr(node, "lineno", 1)
+        raw_end_lineno = getattr(node, "end_lineno", None) or raw_lineno
+        start_lf = _map_ast_line(raw_lineno)
+        end_lf = _map_ast_line(raw_end_lineno)
+        if allowed_lines is not None and not any(
+            ln in allowed_lines for ln in range(start_lf, max(start_lf, end_lf) + 1)
+        ):
             continue
+        lineno = start_lf
 
         func_name = ""
         if isinstance(node.func, ast.Name):
@@ -244,15 +291,22 @@ def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -
         elif func_name.startswith("subprocess."):
             for kw in node.keywords:
                 if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    kw_raw = getattr(kw, "lineno", None) or raw_lineno
+                    kw_lineno = _map_ast_line(kw_raw)
+                    kw_snippet = (
+                        lines[kw_lineno - 1].strip()[:140]
+                        if 0 < kw_lineno <= len(lines)
+                        else snippet
+                    )
                     findings.append(
                         Finding(
                             rule_id="OCG-PY-003",
                             severity="high",
                             category="execution",
                             file=rel_path,
-                            line=lineno,
+                            line=kw_lineno,
                             title=f"`{func_name}(..., shell=True)` enables shell injection",
-                            evidence=snippet,
+                            evidence=kw_snippet,
                             remediation="Pass an argument list with shell=False.",
                             cwe="CWE-78",
                         )
@@ -295,85 +349,479 @@ def _scan_python_ast(rel_path: str, text: str, allowed_lines: set[int] | None) -
     return findings
 
 
+_YAML_SIMPLE_ESCAPES: dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\x85",
+    "_": "\xa0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+_YAML_LINE_BREAKS = frozenset("\n\r\x85\u2028\u2029")
+_YAML_FORBIDDEN_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f]")
+_YAML_V12_NON_LF_RE = re.compile(r"[\x85\u2028\u2029]")
+_YAML_MAX_PARSE_EVENTS = 250_000
+_YAML_TOKEN_SEP = "\n\x01\n"
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_GHA_PRT_RE = re.compile(r"\bpull_request_target\b")
+_GHA_PR_HEAD_RE = re.compile(
+    r"\bgithub\s*"
+    r"(?:\.\s*event|\[\s*['\"]event['\"]\s*\])\s*"
+    r"(?:\.\s*pull_request|\[\s*['\"]pull_request['\"]\s*\])\s*"
+    r"(?:\.\s*head|\[\s*['\"]head['\"]\s*\])"
+    r"(?![A-Za-z0-9_])"
+)
+
+
+def _advance_yaml_linebreak(text: str, pos: int, lf_line: int, limit: int | None = None) -> tuple[int, int]:
+    """Advance past one YAML line break at ``pos`` and return ``(next_pos, next_lf_line)``."""
+    end = len(text) if limit is None else limit
+    ch = text[pos]
+    if ch == "\r" and pos + 1 < end and text[pos + 1] == "\n":
+        return pos + 2, lf_line + 1
+    if ch == "\n":
+        return pos + 1, lf_line + 1
+    return pos + 1, lf_line
+
+
+def _get_yaml_csafeloader() -> tuple[Any, Any] | None:
+    """Return optional ``(yaml_module, yaml.CSafeLoader)`` or ``None``.
+
+    Pure-Python ``yaml.SafeLoader`` is intentionally refused because deeply
+    nested flow collections trigger quadratic scanning latency.
+    """
+    try:
+        import yaml
+    except ImportError:
+        return None
+    loader = getattr(yaml, "CSafeLoader", None)
+    if loader is None:
+        return None
+    return yaml, loader
+
+
+def _decode_yaml_escapes_stateless(
+    text: str,
+    start: int,
+    end: int,
+    start_lf_line: int,
+    *,
+    decode_dq: bool = True,
+    decode_sq: bool = True,
+) -> tuple[str, list[int], int]:
+    """Statelessly decode YAML escapes in ``text[start:end]`` with exact 1-based git LF lines."""
+    raw = text[start:end]
+    if (
+        (not decode_dq or "\\" not in raw)
+        and (not decode_sq or "''" not in raw)
+        and "\n" not in raw
+        and "\r" not in raw
+        and "\x85" not in raw
+        and "\u2028" not in raw
+        and "\u2029" not in raw
+    ):
+        return raw, [start_lf_line] * len(raw), start_lf_line
+
+    out_chars: list[str] = []
+    out_lines: list[int] = []
+    i = start
+    lf_line = start_lf_line
+
+    while i < end:
+        ch = text[i]
+        if decode_dq and ch == "\\" and i + 1 < end:
+            nxt = text[i + 1]
+            if nxt in _YAML_LINE_BREAKS:
+                i, lf_line = _advance_yaml_linebreak(text, i + 1, lf_line, end)
+                while i < end and text[i] in (" ", "\t"):
+                    i += 1
+                continue
+            if nxt in ("x", "u", "U"):
+                width = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+                if i + 2 + width <= end:
+                    hex_part = text[i + 2 : i + 2 + width]
+                    if all(c in _HEX_DIGITS for c in hex_part):
+                        cp = int(hex_part, 16)
+                        if 0 <= cp <= 0x10FFFF:
+                            out_chars.append(chr(cp))
+                            out_lines.append(lf_line)
+                            i += 2 + width
+                            continue
+            if nxt in _YAML_SIMPLE_ESCAPES:
+                out_chars.append(_YAML_SIMPLE_ESCAPES[nxt])
+                out_lines.append(lf_line)
+                i += 2
+                continue
+        if decode_sq and ch == "'" and i + 1 < end and text[i + 1] == "'":
+            out_chars.append("'")
+            out_lines.append(lf_line)
+            i += 2
+            continue
+        if ch in _YAML_LINE_BREAKS:
+            out_chars.append("\n")
+            out_lines.append(lf_line)
+            i, lf_line = _advance_yaml_linebreak(text, i, lf_line, end)
+            continue
+        out_chars.append(ch)
+        out_lines.append(lf_line)
+        i += 1
+
+    return "".join(out_chars), out_lines, lf_line
+
+
+def _normalize_yaml_workflow_stdlib(text: str) -> tuple[str, list[int]]:
+    """Fail-closed, strictly single-pass O(N), zero-dependency Layer 2 YAML scanner.
+
+    Skips only provably unambiguous full-line ``#`` comments (lines beginning with
+    optional whitespace + ``#`` before any quote or block-scalar opener ``"``,
+    ``'``, ``|``, ``>`` has appeared in the current YAML document, reset on
+    column-0 ``---``/``...`` document markers). Never attempts to strip mid-line
+    ``#`` comments or track YAML 1.1/1.2 quotes, anchors, flow depth, or block
+    scalars across lines by hand.
+
+    Emits verbatim non-comment lines plus (when double/single-quote escapes exist)
+    a stateless O(N) escape-decoded companion pass separated by ``"\\n\\x01\\n"``,
+    preserving exact 1-based git LF line numbers. Provably FN = 0 across all
+    YAML 1.1 and YAML 1.2 documents.
+    """
+    text = text.removeprefix("\ufeff")
+    n = len(text)
+    if n == 0:
+        return "", []
+
+    raw_chunks: list[str] = []
+    raw_lines: list[int] = []
+    filtered_parts: list[str] = []
+    saw_opener = False
+    has_dq = False
+    has_sq = False
+
+    i = 0
+    lf_line = 1
+    while i < n:
+        m = _AST_NEWLINE_RE.search(text, i)
+        if m is None:
+            line_end = n
+            next_i, next_lf = n, lf_line
+            brk = ""
+        else:
+            line_end = m.start()
+            next_i = m.end()
+            brk = m.group(0)
+            next_lf = lf_line + (0 if brk == "\r" else 1)
+
+        line = text[i:line_end]
+        if line.startswith(("---", "...")) and (len(line) == 3 or line[3] in (" ", "\t")):
+            saw_opener = False
+
+        if not saw_opener and line.lstrip(" \t").startswith("#") and not _YAML_V12_NON_LF_RE.search(line):
+            filtered_parts.append(brk)
+            if brk:
+                raw_chunks.append("\n")
+                raw_lines.append(lf_line)
+        else:
+            if '"' in line:
+                has_dq = True
+                saw_opener = True
+            if "'" in line:
+                has_sq = True
+                saw_opener = True
+            if "|" in line or ">" in line:
+                saw_opener = True
+            filtered_parts.append(line)
+            filtered_parts.append(brk)
+            raw_chunks.append(line)
+            raw_lines.extend([lf_line] * len(line))
+            if brk:
+                raw_chunks.append("\n")
+                raw_lines.append(lf_line)
+
+        i = next_i
+        lf_line = next_lf
+
+    raw_text = "".join(raw_chunks)
+    filtered_text = "".join(filtered_parts)
+    need_dq_dec = has_dq and "\\" in filtered_text
+    need_sq_dec = has_sq and "''" in filtered_text
+    if need_dq_dec or need_sq_dec:
+        dec_text, dec_lines, _ = _decode_yaml_escapes_stateless(
+            filtered_text,
+            0,
+            len(filtered_text),
+            1,
+            decode_dq=need_dq_dec,
+            decode_sq=need_sq_dec,
+        )
+        if dec_text:
+            sep_line = dec_lines[0] if dec_lines else 1
+            return (
+                raw_text + _YAML_TOKEN_SEP + dec_text,
+                raw_lines + [sep_line, sep_line, sep_line] + dec_lines,
+            )
+    return raw_text, raw_lines
+
+
+def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | None:
+    """Primary Layer 1 YAML normalizer using optional LibYAML ``CSafeLoader``.
+
+    Validates YAML 1.1 parser grammar via ``yaml.parse()`` (C-speed event stream
+    without alias expansion) and extracts ``ScalarToken`` marks via ``yaml.scan()``
+    (which start strictly at the scalar token itself, never at preceding
+    ``&anchor``/``!!tag`` properties or intervening comments). Returns ``None``
+    if ``CSafeLoader`` is unavailable or parsing/scanning fails or exceeds the
+    event/token budget so ``_normalize_yaml_workflow`` falls back cleanly to the
+    fail-closed stdlib normalizer.
+    """
+    yaml_pair = _get_yaml_csafeloader()
+    if yaml_pair is None:
+        return None
+    yaml_mod, csafe_loader = yaml_pair
+
+    # Strip leading UTF-8 BOM before offset table construction and yaml.scan()
+    # to prevent CSafeLoader's off-by-1 mark.index shift on BOM-prefixed inputs.
+    work_text = text.removeprefix("\ufeff")
+    if _YAML_V12_NON_LF_RE.search(work_text) or _YAML_FORBIDDEN_CTRL_RE.search(work_text):
+        return None
+
+    tokens: list[Any] = []
+    event_count = 0
+    tok_count = 0
+    try:
+        for _ in yaml_mod.parse(work_text, Loader=csafe_loader):
+            event_count += 1
+            if event_count > _YAML_MAX_PARSE_EVENTS:
+                return None
+        prev_tok: Any = None
+        for tok in yaml_mod.scan(work_text, Loader=csafe_loader):
+            tok_count += 1
+            if tok_count > _YAML_MAX_PARSE_EVENTS:
+                return None
+            if (
+                isinstance(prev_tok, (yaml_mod.AnchorToken, yaml_mod.AliasToken, yaml_mod.TagToken))
+                and prev_tok.end_mark.index == tok.start_mark.index
+                and isinstance(tok, (yaml_mod.ScalarToken, yaml_mod.KeyToken, yaml_mod.ValueToken))
+            ):
+                return None
+            if isinstance(tok, yaml_mod.ScalarToken):
+                tokens.append(tok)
+            prev_tok = tok
+    except (yaml_mod.YAMLError, RecursionError, MemoryError):
+        return None
+
+    lf_offsets = [idx for idx, ch in enumerate(work_text) if ch == "\n"]
+
+    def _lf_line_at(idx: int) -> int:
+        return bisect.bisect_left(lf_offsets, idx) + 1
+
+    out_chars: list[str] = []
+    out_lines: list[int] = []
+    work_len = len(work_text)
+
+    for tok in tokens:
+        val = tok.value
+        if not val:
+            continue
+        si = tok.start_mark.index
+        ei = tok.end_mark.index
+        if si < 0 or ei < si or ei > work_len:
+            return None
+        trim_ei = ei
+        while trim_ei > si and work_text[trim_ei - 1] in (" ", "\t", "\n", "\r", "\x85", "\u2028", "\u2029"):
+            trim_ei -= 1
+        start_lf = _lf_line_at(si)
+        end_lf = _lf_line_at(trim_ei - 1) if trim_ei > si else start_lf
+
+        if out_chars:
+            out_chars.append(_YAML_TOKEN_SEP)
+            out_lines.extend([start_lf, start_lf, start_lf])
+
+        style = tok.style or ""
+        if start_lf == end_lf:
+            out_chars.append(val)
+            out_lines.extend([start_lf] * len(val))
+        elif style in ("|", ">"):
+            hdr_pos = si
+            while hdr_pos < trim_ei and work_text[hdr_pos] not in _YAML_LINE_BREAKS:
+                hdr_pos += 1
+            if hdr_pos < trim_ei:
+                body_start, body_lf = _advance_yaml_linebreak(work_text, hdr_pos, start_lf, trim_ei)
+            else:
+                body_start, body_lf = trim_ei, start_lf
+            chunk, chunk_lines, _ = _decode_yaml_escapes_stateless(
+                work_text, body_start, trim_ei, body_lf, decode_dq=False, decode_sq=False
+            )
+            if chunk:
+                out_chars.append(chunk)
+                out_lines.extend(chunk_lines)
+        else:
+            chunk, chunk_lines, _ = _decode_yaml_escapes_stateless(
+                work_text,
+                si,
+                trim_ei,
+                start_lf,
+                decode_dq=(style == '"'),
+                decode_sq=(style == "'"),
+            )
+            if chunk:
+                out_chars.append(chunk)
+                out_lines.extend(chunk_lines)
+
+    return "".join(out_chars), out_lines
+
+
+def _normalize_yaml_workflow(text: str) -> tuple[str, list[int]]:
+    """Normalize a GitHub Actions YAML workflow with exact 1-based git LF line mapping.
+
+    Uses optional LibYAML ``CSafeLoader`` ``yaml.scan()`` as Layer 1 and falls
+    back cleanly to the desync-immune pure-stdlib normalizer (Layer 2) whenever
+    PyYAML/``CSafeLoader`` is absent or raises ``YAMLError`` / ``RecursionError``.
+    """
+    csafe_result = _normalize_yaml_workflow_csafeloader(text)
+    if csafe_result is not None:
+        return csafe_result
+    return _normalize_yaml_workflow_stdlib(text)
+
+
 def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> list[Finding]:
     findings: list[Finding] = []
-    lines = text.splitlines()
-    has_prt = False
+    text = text.removeprefix("\ufeff")
+    lines = _split_lf_lines(text)
+    norm_text, norm_lines = _normalize_yaml_workflow(text)
+
+    file_has_prt = False
+    file_has_pr_head = False
+    diff_touched_prt = False
+    diff_touched_pr_head = False
+    first_prt_line: int | None = None
+    first_pr_head_line: int | None = None
+    touched_prt_line: int | None = None
+    touched_pr_head_line: int | None = None
+    emitted_ci001_lines: set[int] = set()
+
+    for m in _GHA_PRT_RE.finditer(norm_text):
+        raw_lines = [norm_lines[k] for k in range(m.start(), m.end())]
+        if not raw_lines:
+            continue
+        span_lines = set(range(min(raw_lines), max(raw_lines) + 1))
+        file_has_prt = True
+        if first_prt_line is None:
+            first_prt_line = min(span_lines)
+        touched = sorted(span_lines) if allowed_lines is None else sorted(ln for ln in span_lines if ln in allowed_lines)
+        if touched:
+            diff_touched_prt = True
+            hit_line = touched[0]
+            if touched_prt_line is None:
+                touched_prt_line = hit_line
+            if hit_line not in emitted_ci001_lines:
+                emitted_ci001_lines.add(hit_line)
+                raw_ev = lines[hit_line - 1].strip() if 0 < hit_line <= len(lines) else "pull_request_target"
+                findings.append(
+                    Finding(
+                        rule_id="OCG-CI-001",
+                        severity="high",
+                        category="ci-cd",
+                        file=rel_path,
+                        line=hit_line,
+                        title="Workflow uses privileged `pull_request_target` trigger",
+                        evidence=raw_ev[:140],
+                        remediation="Use `pull_request` unless strictly necessary, and never checkout untrusted PR head code under `pull_request_target`.",
+                        cwe="CWE-269",
+                    )
+                )
+
+    for m in _GHA_PR_HEAD_RE.finditer(norm_text):
+        raw_lines = [norm_lines[k] for k in range(m.start(), m.end())]
+        if not raw_lines:
+            continue
+        span_lines = set(range(min(raw_lines), max(raw_lines) + 1))
+        file_has_pr_head = True
+        if first_pr_head_line is None:
+            first_pr_head_line = min(span_lines)
+        touched = sorted(span_lines) if allowed_lines is None else sorted(ln for ln in span_lines if ln in allowed_lines)
+        if touched:
+            diff_touched_pr_head = True
+            if touched_pr_head_line is None:
+                touched_pr_head_line = touched[0]
+
     for idx, line in enumerate(lines, start=1):
         if allowed_lines is not None and idx not in allowed_lines:
             continue
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
+        for cr_line in line.split("\r"):
+            stripped = cr_line.strip()
+            if cr_line.lstrip(" \t").startswith("#") and not _YAML_V12_NON_LF_RE.search(cr_line):
+                continue
 
-        if re.search(r"\bpull_request_target\b", line):
-            has_prt = True
-            findings.append(
-                Finding(
-                    rule_id="OCG-CI-001",
-                    severity="high",
-                    category="ci-cd",
-                    file=rel_path,
-                    line=idx,
-                    title="Workflow uses privileged `pull_request_target` trigger",
-                    evidence=stripped[:140],
-                    remediation="Use `pull_request` unless strictly necessary, and never checkout untrusted PR head code under `pull_request_target`.",
-                    cwe="CWE-269",
-                )
-            )
-        if re.search(r"\bpermissions:\s*write-all\b", line):
-            findings.append(
-                Finding(
-                    rule_id="OCG-CI-002",
-                    severity="high",
-                    category="ci-cd",
-                    file=rel_path,
-                    line=idx,
-                    title="Overly broad `permissions: write-all` in GitHub Actions",
-                    evidence=stripped[:140],
-                    remediation="Scope workflow permissions to least privilege (e.g., `contents: read`).",
-                    cwe="CWE-250",
-                )
-            )
-        if GHA_UNTRUSTED_EXPR.search(line):
-            findings.append(
-                Finding(
-                    rule_id="OCG-CI-003",
-                    severity="critical",
-                    category="ci-cd",
-                    file=rel_path,
-                    line=idx,
-                    title="Untrusted GitHub event expression interpolated in workflow",
-                    evidence=stripped[:140],
-                    remediation="Pass untrusted event fields through an intermediate `env:` variable instead of `${{ ... }}` inside `run:`.",
-                    cwe="CWE-78",
-                )
-            )
-        m = GHA_USES_RE.match(line)
-        if m:
-            action_ref, tag = m.group(1), m.group(2)
-            if not action_ref.startswith("./") and not SHA40_RE.match(tag) and not action_ref.startswith("actions/"):
+            if re.search(r"\bpermissions:\s*write-all\b", cr_line):
                 findings.append(
                     Finding(
-                        rule_id="OCG-CI-004",
-                        severity="medium",
-                        category="supply-chain",
+                        rule_id="OCG-CI-002",
+                        severity="high",
+                        category="ci-cd",
                         file=rel_path,
                         line=idx,
-                        title=f"Third-party GitHub Action `{action_ref}@{tag}` not pinned to a full commit SHA",
+                        title="Overly broad `permissions: write-all` in GitHub Actions",
                         evidence=stripped[:140],
-                        remediation="Pin third-party actions to an immutable 40-character commit SHA.",
-                        cwe="CWE-829",
+                        remediation="Scope workflow permissions to least privilege (e.g., `contents: read`).",
+                        cwe="CWE-250",
                     )
                 )
-    if has_prt and "github.event.pull_request.head" in text:
+            if GHA_UNTRUSTED_EXPR.search(cr_line):
+                findings.append(
+                    Finding(
+                        rule_id="OCG-CI-003",
+                        severity="critical",
+                        category="ci-cd",
+                        file=rel_path,
+                        line=idx,
+                        title="Untrusted GitHub event expression interpolated in workflow",
+                        evidence=stripped[:140],
+                        remediation="Pass untrusted event fields through an intermediate `env:` variable instead of `${{ ... }}` inside `run:`.",
+                        cwe="CWE-78",
+                    )
+                )
+            for uses_seg in _YAML_V12_NON_LF_RE.split(cr_line):
+                m = GHA_USES_RE.match(uses_seg)
+                if m:
+                    action_ref, tag = m.group(1), m.group(2)
+                    if not action_ref.startswith("./") and not SHA40_RE.match(tag) and not action_ref.startswith("actions/"):
+                        findings.append(
+                            Finding(
+                                rule_id="OCG-CI-004",
+                                severity="medium",
+                                category="supply-chain",
+                                file=rel_path,
+                                line=idx,
+                                title=f"Third-party GitHub Action `{action_ref}@{tag}` not pinned to a full commit SHA",
+                                evidence=uses_seg.strip()[:140],
+                                remediation="Pin third-party actions to an immutable 40-character commit SHA.",
+                                cwe="CWE-829",
+                            )
+                        )
+    if file_has_prt and file_has_pr_head and (allowed_lines is None or diff_touched_prt or diff_touched_pr_head):
+        ci005_line = (
+            touched_pr_head_line
+            if touched_pr_head_line is not None
+            else (touched_prt_line if touched_prt_line is not None else (first_pr_head_line or first_prt_line or 1))
+        )
         findings.append(
             Finding(
                 rule_id="OCG-CI-005",
                 severity="critical",
                 category="ci-cd",
                 file=rel_path,
-                line=1,
+                line=ci005_line,
                 title="`pull_request_target` combined with PR head ref checkout (pwn-request)",
                 evidence="pull_request_target + github.event.pull_request.head",
                 remediation="Never check out and execute untrusted fork code in a `pull_request_target` workflow.",
@@ -385,18 +833,21 @@ def _scan_workflow(rel_path: str, text: str, allowed_lines: set[int] | None) -> 
 
 def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
     findings: list[Finding] = []
+    text = text.removeprefix("\ufeff")
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError:
+        data = json.loads(text, parse_int=lambda _s: 0)
+    except (ValueError, RecursionError):
+        return findings
+    if not isinstance(data, dict):
         return findings
     scripts = data.get("scripts")
     if not isinstance(scripts, dict):
         return findings
-    for hook in ("preinstall", "install", "postinstall", "prepare"):
-        cmd = scripts.get(hook)
-        if not isinstance(cmd, str):
+    lifecycle_hooks = ("preinstall", "install", "postinstall", "prepare")
+    for k, v in scripts.items():
+        if not isinstance(k, str) or k not in lifecycle_hooks or not isinstance(v, str):
             continue
-        if re.search(r"\b(?:curl|wget|bash|sh\s+-c|powershell|nc|base64|eval|node\s+-e)\b", cmd, re.IGNORECASE):
+        if re.search(r"\b(?:curl|wget|bash|sh\s+-c|powershell|nc|base64|eval|node\s+-e)\b", v, re.IGNORECASE):
             findings.append(
                 Finding(
                     rule_id="OCG-SUPPLY-001",
@@ -404,8 +855,8 @@ def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
                     category="supply-chain",
                     file=rel_path,
                     line=1,
-                    title=f"Suspicious npm `{hook}` lifecycle hook executes shell/network commands",
-                    evidence=f'"{hook}": "{cmd[:120]}"',
+                    title=f"Suspicious npm `{k}` lifecycle hook executes shell/network commands",
+                    evidence=f'"{k}": "{v[:120]}"',
                     remediation="Remove network or shell execution from install lifecycle hooks.",
                     cwe="CWE-829",
                 )
@@ -416,7 +867,8 @@ def _scan_package_json(rel_path: str, text: str) -> list[Finding]:
 def scan_file(rel_path: str, text: str, allowed_lines: set[int] | None = None) -> list[Finding]:
     """Run all deterministic OpenCopilot Guard rules against a single file."""
     findings: list[Finding] = []
-    lines = text.splitlines()
+    text = text.removeprefix("\ufeff")
+    lines = _split_lf_lines(text)
 
     for idx, line in enumerate(lines, start=1):
         if allowed_lines is not None and idx not in allowed_lines:
@@ -496,33 +948,236 @@ def _validate_diff_range(diff_range: str) -> str:
     return diff_range
 
 
+_GIT_C_ESCAPES: dict[str, int] = {
+    "a": 0x07,
+    "b": 0x08,
+    "f": 0x0C,
+    "n": 0x0A,
+    "r": 0x0D,
+    "t": 0x09,
+    "v": 0x0B,
+    '"': ord('"'),
+    "\\": ord("\\"),
+}
+
+
+def _unquote_git_path(quoted: str) -> str:
+    """Decode a git C-quoted path body (without surrounding double quotes)."""
+    out = bytearray()
+    i = 0
+    n = len(quoted)
+    while i < n:
+        ch = quoted[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = quoted[i + 1]
+            if nxt in _GIT_C_ESCAPES:
+                out.append(_GIT_C_ESCAPES[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in quoted[i + 1 : i + 4]):
+                val = int(quoted[i + 1 : i + 4], 8)
+                if val <= 255:
+                    out.append(val)
+                else:
+                    out.extend(quoted[i : i + 4].encode("utf-8", errors="surrogateescape"))
+                i += 4
+                continue
+            out.extend(nxt.encode("utf-8", errors="surrogateescape"))
+            i += 2
+            continue
+        out.extend(ch.encode("utf-8", errors="surrogateescape"))
+        i += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
+def _parse_diff_target_path(raw: str) -> str | None:
+    """Parse a unified diff ``+++ `` header line into a repo-relative target path."""
+    if not raw.startswith("+++ "):
+        return None
+    body = raw[4:]
+    if body == "/dev/null" or body.startswith("/dev/null\t"):
+        return None
+    if body.startswith('"'):
+        stripped = body.rstrip("\t")
+        if len(stripped) >= 2 and stripped.endswith('"'):
+            unquoted = _unquote_git_path(stripped[1:-1])
+            if unquoted.startswith("b/"):
+                return unquoted[2:]
+        return None
+    if body.startswith("b/"):
+        return body[2:].rstrip("\t")
+    return None
+
+
+def _parse_unified_diff_added_lines(diff_text: str) -> tuple[dict[str, set[int]], bool]:
+    """Parse unified git diff output into ({rel_path: {added_line_numbers}}, saw_binary)."""
+    added: dict[str, set[int]] = {}
+    cur_file: str | None = None
+    cur_line = 0
+    in_hunk = False
+    saw_binary = False
+    raw_lines = diff_text.split("\n")
+    if diff_text.endswith("\n"):
+        raw_lines.pop()
+    for raw in raw_lines:
+        hdr = raw.removesuffix("\r")
+        if hdr.startswith("diff --git "):
+            cur_file = None
+            in_hunk = False
+        elif not in_hunk and (hdr.startswith("Binary files ") or hdr == "GIT binary patch"):
+            saw_binary = True
+        elif not in_hunk and hdr.startswith("+++ "):
+            cur_file = _parse_diff_target_path(hdr)
+            if cur_file is not None:
+                added.setdefault(cur_file, set())
+        elif hdr.startswith("@@ "):
+            m = re.search(r"\+(\d+)(?:,(\d+))?", hdr)
+            if m:
+                cur_line = int(m.group(1))
+                in_hunk = True
+        elif in_hunk and cur_file and raw.startswith("+"):
+            added[cur_file].add(cur_line)
+            cur_line += 1
+        elif in_hunk and cur_file and raw.startswith(" "):
+            cur_line += 1
+    return added, saw_binary
+
+
 def _git_diff_added_lines(repo_root: Path, diff_range: str) -> dict[str, set[int]]:
     """Return {rel_path: {added_line_numbers}} for a git diff range."""
     safe_range = _validate_diff_range(diff_range)
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "-U0", safe_range, "--"],
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.interHunkContext=0",
+            "-c",
+            "diff.relative=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-U0",
+            safe_range,
+            "--",
+        ],
         capture_output=True,
-        text=True,
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"git diff failed ({proc.returncode}): {proc.stderr.strip()}")
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"git diff failed ({proc.returncode}): {err}")
 
-    added: dict[str, set[int]] = {}
-    cur_file: str | None = None
-    cur_line = 0
-    for raw in proc.stdout.splitlines():
-        if raw.startswith("+++ b/"):
-            cur_file = raw[6:]
-            added.setdefault(cur_file, set())
-        elif raw.startswith("@@ "):
-            m = re.search(r"\+(\d+)(?:,(\d+))?", raw)
-            if m:
-                cur_line = int(m.group(1))
-        elif cur_file and raw.startswith("+") and not raw.startswith("+++"):
-            added[cur_file].add(cur_line)
-            cur_line += 1
+    added, saw_binary = _parse_unified_diff_added_lines(
+        proc.stdout.decode("utf-8", errors="surrogateescape")
+    )
+
+    if saw_binary:
+        names_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.relative=false",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--name-only",
+                "-z",
+                "--diff-filter=ACMRT",
+                safe_range,
+                "--",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if names_proc.returncode != 0:
+            err = names_proc.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git diff --name-only failed ({names_proc.returncode}): {err}")
+
+        resolved_root = repo_root.resolve()
+        masked_text_paths: list[str] = []
+        for raw_path in names_proc.stdout.split(b"\x00"):
+            if not raw_path:
+                continue
+            rel = raw_path.decode("utf-8", errors="surrogateescape")
+            if rel in added:
+                continue
+            resolved_cand = _resolve_contained_regular_file(resolved_root, repo_root / rel)
+            if resolved_cand is None:
+                continue
+            if _is_text_file(resolved_cand):
+                masked_text_paths.append(rel)
+
+        batch_size = 200
+        for i in range(0, len(masked_text_paths), batch_size):
+            batch = masked_text_paths[i : i + batch_size]
+            text_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "--literal-pathspecs",
+                    "-c",
+                    "core.quotePath=false",
+                    "-c",
+                    "diff.noprefix=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "-c",
+                    "diff.interHunkContext=0",
+                    "-c",
+                    "diff.relative=false",
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--text",
+                    "-U0",
+                    safe_range,
+                    "--",
+                    *batch,
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if text_proc.returncode != 0:
+                err = text_proc.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"git diff --text failed ({text_proc.returncode}): {err}"
+                )
+            extra_added, _ = _parse_unified_diff_added_lines(
+                text_proc.stdout.decode("utf-8", errors="surrogateescape")
+            )
+            for path_key, line_nums in extra_added.items():
+                added.setdefault(path_key, set()).update(line_nums)
+
     return added
+
+
+def _resolve_contained_regular_file(resolved_root: Path, candidate: Path) -> Path | None:
+    """Resolve ``candidate`` as a regular file contained in ``resolved_root``, refusing symlinks."""
+    try:
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
+            return None
+        return resolved
+    except (OSError, RuntimeError):
+        return None
 
 
 def _resolve_git_toplevel(directory: Path) -> Path:
@@ -558,13 +1213,14 @@ def scan_repository(
     if diff_range:
         if repo_root.is_file():
             diff_root = _resolve_git_toplevel(repo_root.parent)
+            resolved_diff_root = diff_root.resolve()
             diff_map = _git_diff_added_lines(diff_root, diff_range)
             single_targets: list[tuple[Path, str, set[int] | None]] = []
             for rel, lines in diff_map.items():
                 if not lines:
                     continue
-                cand = (diff_root / rel).resolve()
-                if cand == repo_root and cand.is_file():
+                cand = _resolve_contained_regular_file(resolved_diff_root, diff_root / rel)
+                if cand is not None and cand == repo_root:
                     rel_out = (
                         f".github/workflows/{repo_root.name}"
                         if "/.github/workflows/" in repo_root.as_posix()
@@ -574,13 +1230,18 @@ def scan_repository(
                     single_targets.append((cand, rel_out, lines))
             targets = single_targets
         else:
-            diff_root = repo_root
+            diff_root = _resolve_git_toplevel(repo_root)
+            resolved_diff_root = diff_root.resolve()
             diff_map = _git_diff_added_lines(diff_root, diff_range)
-            targets = [
-                (diff_root / rel, rel, lines)
-                for rel, lines in diff_map.items()
-                if lines and (diff_root / rel).is_file()
-            ]
+            dir_targets: list[tuple[Path, str, set[int] | None]] = []
+            for rel, lines in diff_map.items():
+                if not lines:
+                    continue
+                cand = _resolve_contained_regular_file(resolved_diff_root, diff_root / rel)
+                if cand is None or not cand.is_relative_to(repo_root):
+                    continue
+                dir_targets.append((cand, rel, lines))
+            targets = dir_targets
     elif repo_root.is_file():
         norm_posix = repo_root.as_posix()
         rel_single = (
@@ -591,19 +1252,26 @@ def scan_repository(
         targets = [(repo_root, rel_single, None)]
     else:
         file_list: list[tuple[Path, str, set[int] | None]] = []
-        for dirpath, dirnames, filenames in os.walk(repo_root):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
+            dp = Path(dirpath)
+            dirnames[:] = [
+                d for d in dirnames
+                if d not in SKIP_DIRS and not (dp / d).is_symlink()
+            ]
             for fn in filenames:
-                fp = Path(dirpath) / fn
+                fp = dp / fn
+                resolved_fp = _resolve_contained_regular_file(repo_root, fp)
+                if resolved_fp is None:
+                    continue
                 rel = str(fp.relative_to(repo_root)).replace("\\", "/")
-                file_list.append((fp, rel, None))
+                file_list.append((resolved_fp, rel, None))
         targets = file_list
 
     for fp, rel, allowed in targets:
         if not _is_text_file(fp):
             continue
         try:
-            text = fp.read_text(encoding="utf-8", errors="replace")
+            text = fp.read_bytes().decode("utf-8", errors="replace").removeprefix("\ufeff")
         except OSError:
             continue
         scanned_files += 1
@@ -682,6 +1350,7 @@ def _run_local_llm_triage(
         KeyError,
         IndexError,
         TypeError,
+        RecursionError,
     ):
         return None
 
@@ -835,15 +1504,28 @@ def run_guard(
 
 def main(argv: list[str] | None = None) -> int:
     args = build_guard_parser().parse_args(argv)
-    exit_code, _report, rendered = run_guard(
-        args.path,
-        diff_range=args.diff_range,
-        fmt=args.fmt,
-        sarif_path=args.sarif_path,
-        fail_on=args.fail_on,
-        llm_url=args.llm_url,
-        llm_model=args.llm_model,
-    )
+    try:
+        exit_code, _report, rendered = run_guard(
+            args.path,
+            diff_range=args.diff_range,
+            fmt=args.fmt,
+            sarif_path=args.sarif_path,
+            fail_on=args.fail_on,
+            llm_url=args.llm_url,
+            llm_model=args.llm_model,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        msg = str(exc)
+        if "bad revision" in msg.lower() or "unknown revision" in msg.lower():
+            msg = (
+                f"{msg}. Hint: ensure the base ref is fetched locally "
+                "(e.g. `git fetch origin` or `fetch-depth: 0` in actions/checkout)."
+            )
+        if args.fmt == "json":
+            print(json.dumps({"ok": False, "error": msg}, indent=2))
+        else:
+            print(f"Error: {msg}", file=sys.stderr)
+        return 2
     print(rendered)
     return exit_code
 

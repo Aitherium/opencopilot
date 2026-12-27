@@ -77,7 +77,7 @@ def _strip_matching_quotes(tok: str) -> str:
 
 def _is_rm_binary(tok: str) -> bool:
     clean = _strip_matching_quotes(tok).lower()
-    return clean == "rm" or clean.endswith("/bin/rm") or clean.endswith("/sbin/rm")
+    return clean == "rm" or clean.endswith(("/bin/rm", "/sbin/rm"))
 
 
 def _tokenize_shell_segments(text: str) -> list[list[str]]:
@@ -144,40 +144,43 @@ def _match_rm_segment(tokens: list[str], *, cmd_pos_only: bool = False) -> str |
     else:
         candidate_indices = [i for i, tok in enumerate(tokens) if _is_rm_binary(tok)]
 
-    for i in candidate_indices:
-        has_recursive = False
-        has_force = False
-        end_of_options = False
-        targets: list[str] = []
-        for raw_arg in tokens[i + 1 :]:
-            arg = _strip_matching_quotes(raw_arg)
-            if end_of_options:
-                targets.append(arg)
-            elif arg == "--":
-                end_of_options = True
-            elif arg.lower() == "--recursive":
-                has_recursive = True
-            elif arg.lower() == "--force":
-                has_force = True
-            elif arg.startswith("--"):
-                continue
-            elif arg.startswith("-") and len(arg) > 1:
-                flags = arg[1:]
-                if "r" in flags or "R" in flags:
-                    has_recursive = True
-                if "f" in flags:
-                    has_force = True
-            else:
-                targets.append(arg)
-        if has_recursive and has_force:
-            for target in targets:
-                if _DESTRUCTIVE_RM_TARGET_RE.fullmatch(target):
-                    return " ".join(tokens[i:])[:100]
+    if not candidate_indices:
+        return None
+    candidate_set = set(candidate_indices)
+    seen_target = False
+    seen_r = False
+    seen_f = False
+    best_i: int | None = None
+
+    for idx in range(len(tokens) - 1, -1, -1):
+        if idx in candidate_set and seen_r and seen_f and seen_target:
+            best_i = idx
+        clean = _strip_matching_quotes(tokens[idx])
+        if clean == "--":
+            seen_r = False
+            seen_f = False
+        elif clean.startswith("--"):
+            low = clean.lower()
+            if low == "--recursive":
+                seen_r = True
+            elif low == "--force":
+                seen_f = True
+        elif clean.startswith("-") and len(clean) > 1:
+            flags = clean[1:]
+            if "r" in flags or "R" in flags:
+                seen_r = True
+            if "f" in flags:
+                seen_f = True
+        elif _DESTRUCTIVE_RM_TARGET_RE.fullmatch(clean):
+            seen_target = True
+
+    if best_i is not None:
+        return " ".join(tokens[best_i:])[:100]
     return None
 
 
 def _inspect_shell_text_rm(text: str, *, depth: int = 0, cmd_pos_only: bool = False) -> str | None:
-    if not text or depth > 2:
+    if not text or depth > 2 or "-" not in text:
         return None
     for seg in _tokenize_shell_segments(text):
         hit = _match_rm_segment(seg, cmd_pos_only=cmd_pos_only)
@@ -192,37 +195,208 @@ def _inspect_shell_text_rm(text: str, *, depth: int = 0, cmd_pos_only: bool = Fa
     return None
 
 
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_JSON_TOKEN_DELIMS = frozenset(" \t\r\n,]")
+
+
+def _inspect_deep_json_text_rm(text: str) -> str | None:
+    """Single-pass O(N) destructive-rm scan for JSON strings too deeply nested for json.loads()."""
+    n = len(text)
+    i = 0
+    in_flat_arr = False
+    expect_val = False
+    arr_tokens: list[str] = []
+
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t", "\r", "\n"):
+            i += 1
+            continue
+        if ch == '"':
+            j = i + 1
+            has_escape = False
+            while j < n:
+                c = text[j]
+                if c == "\\":
+                    has_escape = True
+                    j += 2
+                    continue
+                if c == '"':
+                    break
+                j += 1
+            if j >= n:
+                # Unclosed string literal: stop immediately in O(N) time.
+                break
+            raw_end = j + 1
+            decoded: str | None
+            if has_escape:
+                try:
+                    val = json.loads(text[i:raw_end])
+                    decoded = val if isinstance(val, str) else None
+                except (ValueError, RecursionError):
+                    decoded = None
+            else:
+                decoded = text[i + 1 : j]
+            i = raw_end
+            if decoded is not None:
+                if "-" in decoded:
+                    low = decoded.lower()
+                    r_pos = low.find("r")
+                    if r_pos != -1 and "m" in low[r_pos + 1 :]:
+                        hit = _inspect_shell_text_rm(decoded)
+                        if hit:
+                            return hit
+                if in_flat_arr:
+                    if expect_val:
+                        arr_tokens.append(decoded)
+                        expect_val = False
+                    else:
+                        in_flat_arr = False
+                        arr_tokens.clear()
+            elif in_flat_arr:
+                in_flat_arr = False
+                arr_tokens.clear()
+            continue
+        if ch == "[":
+            in_flat_arr = True
+            expect_val = True
+            arr_tokens.clear()
+            i += 1
+            continue
+        if ch == ",":
+            if in_flat_arr:
+                if not expect_val:
+                    expect_val = True
+                else:
+                    in_flat_arr = False
+                    arr_tokens.clear()
+            i += 1
+            continue
+        if ch == "]":
+            if in_flat_arr:
+                if not expect_val and arr_tokens:
+                    hit = _match_rm_segment(arr_tokens)
+                    if hit:
+                        return hit
+                in_flat_arr = False
+                arr_tokens.clear()
+            i += 1
+            continue
+        if in_flat_arr and expect_val:
+            if ch == "t" and text.startswith("true", i) and (i + 4 == n or text[i + 4] in _JSON_TOKEN_DELIMS):
+                arr_tokens.append("True")
+                expect_val = False
+                i += 4
+                continue
+            if ch == "f" and text.startswith("false", i) and (i + 5 == n or text[i + 5] in _JSON_TOKEN_DELIMS):
+                arr_tokens.append("False")
+                expect_val = False
+                i += 5
+                continue
+            if ch == "-" or ("0" <= ch <= "9"):
+                m = _JSON_NUMBER_RE.match(text, i)
+                if m is not None:
+                    end_pos = m.end()
+                    if end_pos == n or text[end_pos] in _JSON_TOKEN_DELIMS:
+                        num_raw = m.group(0)
+                        if "." in num_raw or "e" in num_raw or "E" in num_raw:
+                            try:
+                                num_tok: str | None = str(float(num_raw))
+                            except ValueError:
+                                num_tok = None
+                        else:
+                            # Fast path matching json.loads(..., parse_int=lambda _s: 0).
+                            num_tok = "0"
+                        if num_tok is not None:
+                            arr_tokens.append(num_tok)
+                            expect_val = False
+                            i = end_pos
+                            continue
+                    in_flat_arr = False
+                    arr_tokens.clear()
+                    i = end_pos
+                    continue
+        if in_flat_arr:
+            in_flat_arr = False
+            arr_tokens.clear()
+        i += 1
+    return None
+
+
 def _inspect_value_rm(val: Any) -> str | None:
-    if isinstance(val, str):
-        stripped = val.lstrip()
-        if stripped.startswith(("{", "[")):
-            try:
-                parsed = json.loads(val)
-            except ValueError:
-                parsed = None
-            if parsed is not None:
-                hit = _inspect_value_rm(parsed)
+    stack: list[Any] = [val]
+    seen_containers: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            stripped = cur.lstrip()
+            if stripped.startswith(("{", "[")):
+                parsed: Any = None
+                hit_recursion = False
+                try:
+                    parsed = json.loads(cur, parse_int=lambda _s: 0)
+                except ValueError:
+                    parsed = None
+                except RecursionError:
+                    parsed = None
+                    hit_recursion = True
+                if parsed is not None:
+                    stack.append(parsed)
+                elif hit_recursion:
+                    deep_hit = _inspect_deep_json_text_rm(cur)
+                    if deep_hit:
+                        return deep_hit
+            hit = _inspect_shell_text_rm(cur)
+            if hit:
+                return hit
+        elif isinstance(cur, dict):
+            cid = id(cur)
+            if cid in seen_containers:
+                continue
+            seen_containers.add(cid)
+            stack.extend(reversed(list(cur.values())))
+        elif isinstance(cur, (list, tuple)):
+            cid = id(cur)
+            if cid in seen_containers:
+                continue
+            seen_containers.add(cid)
+            if cur and all(isinstance(x, (str, int, float, bool)) for x in cur):
+                tokens = [str(x) for x in cur]
+                hit = _match_rm_segment(tokens)
                 if hit:
                     return hit
-        return _inspect_shell_text_rm(val)
-    if isinstance(val, dict):
-        for v in val.values():
-            hit = _inspect_value_rm(v)
-            if hit:
-                return hit
-        return None
-    if isinstance(val, (list, tuple)):
-        if val and all(isinstance(x, (str, int, float, bool)) for x in val):
-            tokens = [str(x) for x in val]
-            hit = _match_rm_segment(tokens)
-            if hit:
-                return hit
-        for item in val:
-            hit = _inspect_value_rm(item)
-            if hit:
-                return hit
-        return None
+            stack.extend(reversed(cur))
     return None
+
+
+def _serialize_arguments_safe(arguments: Any) -> str:
+    if isinstance(arguments, str):
+        return arguments
+    try:
+        return json.dumps(arguments, sort_keys=True)
+    except (RecursionError, TypeError, ValueError):
+        parts: list[str] = []
+        stack: list[Any] = [arguments]
+        seen: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                cid = id(cur)
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                for k, v in reversed(list(cur.items())):
+                    stack.append(v)
+                    stack.append(k)
+            elif isinstance(cur, (list, tuple)):
+                cid = id(cur)
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                stack.extend(reversed(cur))
+            elif cur is not None:
+                parts.append(str(cur))
+        return "\n".join(parts)
 
 
 def find_destructive_rm(payload: Any) -> str | None:
@@ -291,7 +465,7 @@ def redact_secrets(text: str) -> dict:
 
 def guard_tool_call(tool_name: str, arguments: dict | str) -> ShieldVerdict:
     """Pre-execution safety check for agent tool calls."""
-    serialized = arguments if isinstance(arguments, str) else json.dumps(arguments, sort_keys=True)
+    serialized = _serialize_arguments_safe(arguments)
     matches: list[dict] = []
     max_risk = 0.0
 

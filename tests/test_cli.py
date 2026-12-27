@@ -31,7 +31,7 @@ class _FakeResponse:
     def read(self) -> bytes:
         return self._raw
 
-    def __enter__(self) -> _FakeResponse:
+    def __enter__(self) -> _FakeResponse:  # noqa: PYI034
         return self
 
     def __exit__(self, *args: object) -> None:
@@ -68,7 +68,7 @@ class TestOpenCopilotClient(unittest.TestCase):
         self.assertTrue(_is_internal_tls_host("127.0.0.1"))
         self.assertTrue(_is_internal_tls_host("localhost"))
         self.assertTrue(_is_internal_tls_host("::1"))
-        cgnat_peer = ".".join(["100", "64", "0", "3"])
+        cgnat_peer = ".".join(["100", "64", "0", "3"])  # noqa: FLY002
         self.assertTrue(_is_internal_tls_host(cgnat_peer))
         self.assertFalse(_is_internal_tls_host("api.aitherium.com"))
 
@@ -122,9 +122,8 @@ class TestOpenCopilotClient(unittest.TestCase):
 
     def test_cli_version(self) -> None:
         buf = io.StringIO()
-        with mock.patch("sys.stdout", buf):
-            with self.assertRaises(SystemExit) as ctx:
-                main(["--version"])
+        with mock.patch("sys.stdout", buf), self.assertRaises(SystemExit) as ctx:
+            main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn(f"opencopilot {__version__}", buf.getvalue())
 

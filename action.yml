@@ -1,5 +1,5 @@
 name: "OpenCopilot Guard — Local-First Autonomous Security Scanner"
-description: "Zero-SaaS PR diff, CI/CD, secret, AST, and supply-chain security scanner with native SARIF output. Apache-2.0."
+description: "Zero-SaaS PR diff, CI/CD, secret, AST, and supply-chain security scanner with native SARIF output. MITNC-1.0."
 author: "Aitherium"
 branding:
   icon: "shield"
@@ -70,12 +70,17 @@ runs:
         if [ -n "$OCG_LLM_URL" ]; then
           ARGS+=(--llm-url "$OCG_LLM_URL" --llm-model "$OCG_LLM_MODEL")
         fi
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "$TMP_DIR"' EXIT
+        REPORT_FILE="$TMP_DIR/ocg-report.md"
         set +e
-        python3 -m opencopilot.cli "${ARGS[@]}" --format markdown > /tmp/ocg-report.md
+        python3 -m opencopilot.cli "${ARGS[@]}" --format markdown > "$REPORT_FILE"
         RC=$?
         set -e
-        cat /tmp/ocg-report.md >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
-        cat /tmp/ocg-report.md
+        cat "$REPORT_FILE" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+        cat "$REPORT_FILE"
         COUNT=$(python3 -c 'import json, os; d = json.load(open(os.environ["OCG_SARIF_FILE"], encoding="utf-8")); print(len(d["runs"][0]["results"]))' 2>/dev/null || echo "0")
-        echo "finding_count=$COUNT" >> "$GITHUB_OUTPUT"
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "finding_count=$COUNT" >> "$GITHUB_OUTPUT"
+        fi
         exit $RC

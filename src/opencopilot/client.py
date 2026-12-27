@@ -34,11 +34,19 @@ DEFAULT_LOCAL_MODEL = "aitherzeal-35b"
 _CA_BUNDLE_CANDIDATES: tuple[Path, ...] = (
     Path.home() / ".aither" / "aithernet-ca-bundle.pem",
     Path.home() / "aithernet-ca-bundle.pem",
-    Path("/app/AitherOS/Library/Data/tls/combined-ca-bundle.pem"),
     Path("/certs/ca-chain.pem"),
 )
 
 PRESETS: dict[str, dict[str, Any]] = {
+    "byok-starter": {
+        "id": "byok-starter",
+        "label": "BYOK Starter (Zero GPU · Your Frontier Key)",
+        "max_task_cost_usd": 0.0,
+        "model": "byok-frontier",
+        "requires_byok": True,
+        "require_local_gpu": False,
+        "allow_cloud_egress": True,
+    },
     "sovereign": {
         "id": "sovereign",
         "label": "Sovereign ($0/task)",
@@ -198,7 +206,7 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
             return {}
         data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -283,7 +291,12 @@ def _profile_token(prof: dict[str, Any]) -> str | None:
 
 
 def load_aither_auth_profile() -> dict[str, Any]:
-    """Read the active non-expired profile from ``~/.aither/auth.json``."""
+    """Read the active non-expired profile from ``~/.aither/auth.json``.
+
+    Follows Contract §1 profile resolution order:
+    ``active_profile`` -> ``portal`` -> ``cloud`` -> ``local`` -> remaining URL-keyed profiles,
+    selecting the first profile yielding a valid non-placeholder, non-expired token.
+    """
     data = _read_json_dict(_aither_dir() / "auth.json")
     if not data:
         return {}
@@ -291,13 +304,12 @@ def load_aither_auth_profile() -> dict[str, Any]:
     if isinstance(profiles, dict):
         active = str(data.get("active_profile") or "").strip()
         ordered_keys: list[str] = []
-        if active and active != "local" and active in profiles:
-            ordered_keys.append(active)
+        for candidate in (active, "portal", "cloud", "local"):
+            if candidate and candidate in profiles and candidate not in ordered_keys:
+                ordered_keys.append(candidate)
         for key in profiles:
-            if key != "local" and key not in ordered_keys:
+            if key not in ordered_keys:
                 ordered_keys.append(key)
-        if "local" in profiles and "local" not in ordered_keys:
-            ordered_keys.append("local")
 
         chosen_key = ""
         chosen: dict[str, Any] | None = None
@@ -305,13 +317,17 @@ def load_aither_auth_profile() -> dict[str, Any]:
             prof = profiles.get(key)
             if not isinstance(prof, dict):
                 continue
-            if chosen is None and key != "local":
-                chosen_key, chosen = key, prof
             if _profile_token(prof):
                 chosen_key, chosen = key, prof
                 break
         if chosen is None and active and isinstance(profiles.get(active), dict):
             chosen_key, chosen = active, profiles[active]
+        if chosen is None:
+            for key in ordered_keys:
+                prof = profiles.get(key)
+                if isinstance(prof, dict):
+                    chosen_key, chosen = key, prof
+                    break
         if chosen is None:
             return {}
         merged = dict(chosen)
@@ -330,6 +346,13 @@ def load_aither_auth_profile() -> dict[str, Any]:
     return out
 
 
+def _host_matches_domain(host: str, domain: str) -> bool:
+    """Return True only when *host* equals *domain* or is a strict subdomain of it."""
+    h = (host or "").strip().lower().rstrip(".")
+    d = domain.strip().lower().rstrip(".")
+    return bool(h) and (h == d or h.endswith(f".{d}"))
+
+
 def resolve_auth_token(explicit: str | None = None, *, base_url: str | None = None) -> str | None:
     """Resolve auth bearer across explicit arg, provider env vars, ``~/.aither/``, and ``tui/.env``."""
     if isinstance(explicit, str) and explicit.strip():
@@ -340,15 +363,15 @@ def resolve_auth_token(explicit: str | None = None, *, base_url: str | None = No
         host = (urllib.parse.urlparse(base_url).hostname or "").strip().lower()
 
     provider_priority: list[tuple[tuple[str, ...], tuple[str, ...]]] = []
-    if host.endswith("openrouter.ai"):
+    if _host_matches_domain(host, "openrouter.ai"):
         provider_priority.append((("OPENROUTER_API_KEY",), ("openrouter",)))
-    elif host.endswith("deepseek.com"):
+    elif _host_matches_domain(host, "deepseek.com"):
         provider_priority.append((("DEEPSEEK_API_KEY",), ("deepseek",)))
-    elif host.endswith("openai.com"):
+    elif _host_matches_domain(host, "openai.com"):
         provider_priority.append((("OPENAI_API_KEY",), ("openai",)))
-    elif host.endswith("anthropic.com"):
+    elif _host_matches_domain(host, "anthropic.com"):
         provider_priority.append((("ANTHROPIC_API_KEY",), ("anthropic",)))
-    elif host.endswith("googleapis.com"):
+    elif _host_matches_domain(host, "googleapis.com"):
         provider_priority.append((("GEMINI_API_KEY", "GOOGLE_API_KEY"), ("gemini", "google")))
 
     pkeys = load_aither_provider_keys()
@@ -538,6 +561,7 @@ def probe_router_8150(
             OSError,
             http.client.HTTPException,
             ValueError,
+            RecursionError,
         ) as exc:
             last_error = f"{scheme}: {exc}"
             continue
@@ -567,8 +591,8 @@ def resolve_cloud_router_url() -> str:
 
     inf = cfg.get("inference_url")
     if isinstance(inf, str) and inf.strip():
-        host = (urllib.parse.urlparse(inf).hostname or "").strip().lower()
-        if host.endswith("aitherium.com") and host != "api.aitherium.com" and not _is_internal_tls_host(host):
+        host = (urllib.parse.urlparse(inf).hostname or "").strip().lower().rstrip(".")
+        if _host_matches_domain(host, "aitherium.com") and host != "api.aitherium.com" and not _is_internal_tls_host(host):
             return _normalize_v1_base_url(inf)
 
     return DEFAULT_CLOUD_ROUTER
@@ -715,15 +739,24 @@ def resolve_default_model(
     timeout: float = 1.5,
 ) -> str:
     """Resolve the active default model from preset, env, ``~/.aither/config.json``, or ``/v1/models``."""
-    if preset in ("balanced", "max", "fast", "hybrid-deepseek", "hybrid-neon", "hybrid-deepseek-neon", "cloud-byok"):
+    if preset in (
+        "byok-starter",
+        "balanced",
+        "max",
+        "fast",
+        "hybrid-deepseek",
+        "hybrid-neon",
+        "hybrid-deepseek-neon",
+        "cloud-byok",
+    ):
         if not base_url:
             return str(PRESETS[preset]["model"])
         parsed = urllib.parse.urlparse(base_url)
         host = (parsed.hostname or "").strip().lower()
-        if parsed.port == 8150 or host.endswith("aitherium.com") or (
-            preset in ("hybrid-deepseek", "cloud-byok") and host.endswith("deepseek.com")
+        if parsed.port == 8150 or _host_matches_domain(host, "aitherium.com") or (
+            preset in ("hybrid-deepseek", "cloud-byok", "byok-starter") and _host_matches_domain(host, "deepseek.com")
         ) or (
-            preset in ("hybrid-neon", "cloud-byok") and host.endswith("googleapis.com")
+            preset in ("hybrid-neon", "cloud-byok", "byok-starter") and _host_matches_domain(host, "googleapis.com")
         ):
             return str(PRESETS[preset]["model"])
 
@@ -895,9 +928,11 @@ def render_client_config(
         if preset == "hybrid-deepseek":
             byok_line = "adk keys set deepseek <key>"
         elif preset == "hybrid-neon":
-            byok_line = "adk keys set google <key>  # or adk auth add google-ai-ultra"
+            byok_line = "adk keys set google <key>"
         elif preset in ("hybrid-deepseek-neon", "cloud-byok"):
-            byok_line = "adk keys set deepseek <key> && adk keys set google <key>  # or adk auth add google-ai-ultra"
+            byok_line = "adk keys set deepseek <key> && adk keys set google <key>"
+        elif preset == "byok-starter":
+            byok_line = "adk keys set deepseek <key>  # or: openai, anthropic, google, openrouter"
         elif p["requires_byok"]:
             byok_line = "adk secret set OPENROUTER_API_KEY --stdin"
         else:
@@ -924,7 +959,7 @@ def render_client_config(
         ]
         if tier_flags:
             awdk_lines.append(f"adk fusion configure --preset {preset} {' '.join(tier_flags)}")
-        awdk_lines.append(f'adk solve --fusion --preset {preset} "Fix the failing tests and verify with pytest"')
+        awdk_lines.append(f'adk fusion run --preset {preset} "Fix the failing tests and verify with pytest"')
         snippet = "\n".join(awdk_lines)
         return {"client": client, "filename": "shell (awdk CLI)", "snippet": snippet}
 
@@ -970,7 +1005,7 @@ def _http_json(
         raw = exc.read().decode("utf-8", errors="replace")
         try:
             body = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             body = {"error": raw[:300]}
         return exc.code, body
 

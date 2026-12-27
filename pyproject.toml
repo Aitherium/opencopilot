@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "openaw-copilot"
 version = "0.4.1"
-description = "Open-source local-first AI coding router, autonomous PR/supply-chain security guard, and AI firewall (opencopilot.dev)"
+description = "Local-first AI coding router, autonomous PR/supply-chain security guard, and AI firewall (opencopilot.dev, MITNC-1.0)"
 readme = "README.md"
 license = { text = "LicenseRef-MITNC-1.0" }
 requires-python = ">=3.10"
