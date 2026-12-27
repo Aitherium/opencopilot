@@ -595,6 +595,19 @@ def _normalize_yaml_workflow_csafeloader(text: str) -> tuple[str, list[int]] | N
     if _YAML_V12_NON_LF_RE.search(work_text) or _YAML_FORBIDDEN_CTRL_RE.search(work_text):
         return None
 
+    # Anti-DoS: LibYAML CSafeLoader exhibits super-linear latency on deeply nested
+    # flow collections (e.g. 10k-25k nested brackets). Fall back cleanly to the
+    # strictly O(N) Layer 2 stdlib normalizer whenever flow depth exceeds 256.
+    if (work_text.count("[") + work_text.count("{")) > 256:
+        _flow_depth = 0
+        for _ch in work_text:
+            if _ch in "[{":
+                _flow_depth += 1
+                if _flow_depth > 256:
+                    return None
+            elif _ch in "]}" and _flow_depth > 0:
+                _flow_depth -= 1
+
     tokens: list[Any] = []
     event_count = 0
     tok_count = 0

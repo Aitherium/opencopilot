@@ -368,6 +368,26 @@ def main(argv: list[str] | None = None) -> int:
             if not args.candidates_json:
                 print(json.dumps({"ok": False, "error": "Provide --candidates-json for opencopilot bricks verify"}))
                 return 2
+            _jdepth = 0
+            _in_str = False
+            _esc = False
+            for _ch in args.candidates_json:
+                if _in_str:
+                    if _esc:
+                        _esc = False
+                    elif _ch == "\\":
+                        _esc = True
+                    elif _ch == '"':
+                        _in_str = False
+                elif _ch == '"':
+                    _in_str = True
+                elif _ch in "[{":
+                    _jdepth += 1
+                    if _jdepth > 64:
+                        print(json.dumps({"ok": False, "error": "Invalid --candidates-json: nesting depth exceeds limit (64)"}))
+                        return 2
+                elif _ch in "]}" and _jdepth > 0:
+                    _jdepth -= 1
             try:
                 cands = json.loads(args.candidates_json)
             except (ValueError, RecursionError) as exc:
