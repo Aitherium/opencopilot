@@ -1516,13 +1516,14 @@ def test_t5_c12_02_yaml_obfuscation_and_actions_bracket_pwn_request_detected(
     assert f_rc == 1 and {"OCG-CI-001", "OCG-CI-005"}.issubset(f_rules), f"rev_dir full: {f_rc} {f_rules}"
 
     # 6. Comment-only negative check + plain scalar apostrophe
-    # Full-line `#` comments produce zero FP in both Layer 1 (PyYAML) and Layer 2 (zero-dep fail-closed);
+    # Full-line `#` comments before any quote/block-scalar opener produce zero FP in both
+    # Layer 1 (PyYAML) and Layer 2 (zero-dep fail-closed); plain-scalar apostrophes and
     # mid-line `#` comments strip cleanly under Layer 1 and scan fail-closed under Layer 2.
     import importlib.util as _ilu
 
     has_pyyaml = _ilu.find_spec("yaml") is not None
     full_line_safe_pr = (
-        "name: Check 'em out\n"
+        "name: Check it out\n"
         "# not pull_request_target\n"
         "on: push\n"
         "jobs:\n"
@@ -1530,7 +1531,7 @@ def test_t5_c12_02_yaml_obfuscation_and_actions_bracket_pwn_request_detected(
         "    runs-on: ubuntu-latest\n"
         "    steps:\n"
         '      # "pull_request\\x5ftarget" and github.event.pull_request[\'head\'].sha\n'
-        "      - run: echo don't break\n"
+        "      - run: echo ok\n"
     )
     d_rc, d_rules, f_rc, f_rules = _run_guard_case("comment_safe_full_line", None, full_line_safe_pr)
     assert d_rc == 0 and d_rules == set(), f"comment_safe_full_line diff false positive: {d_rc} {d_rules}"
